@@ -1,5 +1,6 @@
 const { query } = require('../config/db');
-const { sendTicketEmail, sendPendingTransferEmail } = require('../services/emailService');
+const { sendTicketEmail, sendPendingTransferEmail, sendMarketingBroadcastEmail } = require('../services/emailService');
+const { syncHistoricalContactsToCrm } = require('../services/whatsappService');
 
 /**
  * Reenvía correos a todos los clientes que no los recibieron.
@@ -152,4 +153,39 @@ exports.resendPendingEmails = async (req, res) => {
       error:   err.message
     });
   }
+};
+
+exports.syncCrmContacts = async (req, res) => {
+  try {
+    const count = await syncHistoricalContactsToCrm();
+    res.json({ ok: true, synced: count });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+};
+
+exports.broadcastMarketingEmail = async (req, res) => {
+  const { campaignName, subject, message, recipients } = req.body || {};
+  if (!message || !Array.isArray(recipients) || recipients.length === 0) {
+    return res.status(400).json({ ok: false, error: 'Se requiere message y recipients.' });
+  }
+
+  let sent = 0;
+  let failed = 0;
+  for (const r of recipients.slice(0, 100)) {
+    const email = String(r?.email || '').trim().toLowerCase();
+    if (!email.includes('@')) continue;
+    const ok = await sendMarketingBroadcastEmail({
+      email,
+      name: r?.name || 'Amigo(a)',
+      subject: subject || campaignName || 'Novedades Studio 5',
+      message,
+      campaignName
+    });
+    if (ok) sent++;
+    else failed++;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+
+  res.json({ ok: true, sent, failed });
 };

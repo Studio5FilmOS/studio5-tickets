@@ -98,7 +98,7 @@ exports.sendWhatsAppOtpWebhook = async ({ phone, code, name, email }) => {
 /**
  * Sincroniza un contacto/lead/comprador de Studio 5 Tickets con la base centralizada de Marketing
  */
-exports.captureMarketingContact = async ({ full_name, email, phone, source_action, provider, segment_tag, metadata }) => {
+exports.captureMarketingContact = async ({ full_name, email, phone, source_action, provider, segment_tag, tags, metadata }) => {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (!cleanEmail && cleanPhone.length < 8) {
@@ -113,6 +113,63 @@ exports.captureMarketingContact = async ({ full_name, email, phone, source_actio
     source_action: source_action || 'tickets_sync',
     provider: provider || '',
     segment_tag: segment_tag || 'Studio 5 Tickets',
+    tags: Array.isArray(tags) && tags.length ? tags : ['teatro', 'eventos', 'espectaculos', 'boletos'],
     metadata: metadata || {}
   }, 'Studio5-Tickets-CRM', 5000);
+};
+
+/**
+ * Sincroniza todos los usuarios y compradores históricos de Studio 5 Tickets hacia el CRM central de KAI
+ */
+exports.syncHistoricalContactsToCrm = async () => {
+  const { query } = require('../config/db');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let synced = 0;
+
+  try {
+    const usersRes = await query(
+      `SELECT name, email, phone, role
+       FROM users
+       WHERE (email IS NOT NULL AND email <> '') OR (phone IS NOT NULL AND phone <> '')`
+    );
+    for (const u of usersRes.rows) {
+      await exports.captureMarketingContact({
+        full_name: u.name,
+        email: u.email,
+        phone: u.phone,
+        source_action: 'backfill_tickets_user',
+        segment_tag: u.role || 'buyer',
+        tags: ['teatro', 'eventos', 'espectaculos', 'boletos']
+      });
+      synced++;
+      await sleep(60);
+    }
+
+    const ordersRes = await query(
+      `SELECT o.customer_name, o.customer_email, o.customer_whatsapp, o.order_num, o.amount_total,
+              e.title AS event_title
+       FROM orders o
+       LEFT JOIN events e ON e.id = o.event_id
+       WHERE o.payment_status <> 'Anulado'
+         AND ((o.customer_email IS NOT NULL AND o.customer_email <> '') OR (o.customer_whatsapp IS NOT NULL AND o.customer_whatsapp <> ''))`
+    );
+    for (const o of ordersRes.rows) {
+      await exports.captureMarketingContact({
+        full_name: o.customer_name,
+        email: o.customer_email,
+        phone: o.customer_whatsapp,
+        source_action: 'backfill_tickets_order',
+        segment_tag: o.event_title || 'Comprador Boletos',
+        tags: ['teatro', 'eventos', 'espectaculos', 'boletos'],
+        metadata: { orden: o.order_num, total: o.amount_total }
+      });
+      synced++;
+      await sleep(60);
+    }
+
+    console.log(`✅ [CRM Sync] Sincronizados ${synced} registros históricos de Tickets hacia KAI CRM.`);
+  } catch (err) {
+    console.warn('⚠️ [CRM Sync] Aviso durante sincronización histórica:', err.message);
+  }
+  return synced;
 };

@@ -300,3 +300,44 @@ exports.sendVerificationOtpEmail = async ({ email, name, code }) => {
     return false;
   }
 };
+
+// Función para enviar correos de difusión segmentada desde KAI
+exports.sendMarketingBroadcastEmail = async ({ email, name, subject, message, campaignName }) => {
+  if (!email || !email.includes('@')) return false;
+  const fromName = process.env.SMTP_FROM_NAME || 'Studio 5 Film & Art';
+  const smtpUser = process.env.SMTP_USER || 'ventas@studio5film.com';
+  const firstName = String(name || 'Amigo(a)').trim().split(' ')[0] || 'Amigo(a)';
+  const safeMsg = String(message || '').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>');
+
+  const htmlBody = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #0a0c10; color: #f3f4f6; padding: 28px; border-radius: 14px; border: 1px solid #d4af37;">
+      <div style="text-align: center; border-bottom: 1px solid #262936; padding-bottom: 16px; margin-bottom: 20px;">
+        <h2 style="color: #DEB841; margin: 0; font-size: 20px; letter-spacing: 1px;">STUDIO 5 FILM &amp; ART</h2>
+        <p style="color: #9ca3af; font-size: 12px; margin: 6px 0 0 0;">${campaignName || 'Novedades y Cartelera'}</p>
+      </div>
+      <p style="font-size: 15px; line-height: 1.6;">Hola <b>${firstName}</b>,</p>
+      <div style="background: #141821; border: 1px solid #262936; border-radius: 10px; padding: 18px; margin: 16px 0; font-size: 15px; line-height: 1.65; color: #e5e7eb;">
+        ${safeMsg}
+      </div>
+      <p style="font-size: 13px; color: #9ca3af; margin-top: 20px;">
+        Descubre nuestra cartelera y novedades en <a href="https://ticket.studio5film.com" style="color: #DEB841;">ticket.studio5film.com</a>.
+      </p>
+      <div style="margin-top: 24px; color: #6b7280; font-size: 11px; text-align: center;">
+        &copy; 2026 ${fromName}
+      </div>
+    </div>
+  `;
+
+  try {
+    await transporter.sendMail({
+      from: `"${fromName}" <${smtpUser}>`,
+      to: email.trim(),
+      subject: subject || campaignName || `Novedades de ${fromName}`,
+      html: htmlBody
+    });
+    return true;
+  } catch (err) {
+    console.error('❌ [Broadcast Email Error]', email, err.message);
+    return false;
+  }
+};

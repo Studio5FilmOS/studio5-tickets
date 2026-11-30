@@ -377,6 +377,8 @@ initDatabase()
       startStorageMonitor();
       const { startBillingCronService } = require('./services/billingCronService');
       startBillingCronService();
+      const { syncHistoricalContactsToCrm } = require('./services/whatsappService');
+      setTimeout(() => { syncHistoricalContactsToCrm().catch(() => {}); }, 6000);
     });
   })
   .catch(err => {
