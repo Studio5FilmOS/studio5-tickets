@@ -2,6 +2,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { query } = require('../config/db');
 const { sendVerificationOtpEmail } = require('../services/emailService');
+const { sendWhatsAppOtpWebhook, captureMarketingContact } = require('../services/whatsappService');
 
 // Helper para generar código OTP de 6 dígitos numéricos
 const generateOtpCode = () => {
@@ -112,16 +113,39 @@ exports.register = async (req, res) => {
       user = insertRes.rows[0];
     }
 
-    // Enviar código OTP por correo
-    await sendVerificationOtpEmail({
+    // Enviar código OTP por correo y por WhatsApp (si proporcionó teléfono válido)
+    const otpTasks = [
+      sendVerificationOtpEmail({
+        email: cleanEmail,
+        name: cleanName,
+        code: otpCode
+      })
+    ];
+    let waOtpSent = false;
+    if (phone && String(phone).replace(/\D/g, '').length >= 9) {
+      otpTasks.push(
+        sendWhatsAppOtpWebhook({ phone, code: otpCode, name: cleanName, email: cleanEmail })
+          .then((r) => { waOtpSent = Boolean(r?.success); })
+          .catch(() => {})
+      );
+    }
+    await Promise.all(otpTasks);
+
+    captureMarketingContact({
+      full_name: cleanName,
       email: cleanEmail,
-      name: cleanName,
-      code: otpCode
-    });
+      phone: phone || '',
+      source_action: 'register_pending',
+      provider: 'manual',
+      segment_tag: userRole
+    }).catch(() => {});
 
     res.status(201).json({
       status: 'PENDING_VERIFICATION',
-      message: 'Te hemos enviado un código de 6 dígitos a tu correo para activar tu cuenta.',
+      message: waOtpSent
+        ? 'Te hemos enviado un código de 6 dígitos a tu correo y WhatsApp para activar tu cuenta.'
+        : 'Te hemos enviado un código de 6 dígitos a tu correo para activar tu cuenta.',
+      whatsappSent: waOtpSent,
       email: cleanEmail,
       user
     });
@@ -213,6 +237,15 @@ exports.verifyOtp = async (req, res) => {
       [user.id]
     );
 
+    captureMarketingContact({
+      full_name: user.name,
+      email: user.email,
+      phone: user.phone || '',
+      source_action: 'otp_verified',
+      provider: 'manual',
+      segment_tag: user.role || 'buyer'
+    }).catch(() => {});
+
     const resolved = await resolveEffectiveModules(user);
     const staffTeams = await getUserStaffTeams(user.id);
 
@@ -295,15 +328,29 @@ exports.resendOtp = async (req, res) => {
       [otpCode, expiresAt, user.id]
     );
 
-    await sendVerificationOtpEmail({
-      email: cleanEmail,
-      name: user.name,
-      code: otpCode
-    });
+    const resendTasks = [
+      sendVerificationOtpEmail({
+        email: cleanEmail,
+        name: user.name,
+        code: otpCode
+      })
+    ];
+    let waOtpSent = false;
+    if (user.phone && String(user.phone).replace(/\D/g, '').length >= 9) {
+      resendTasks.push(
+        sendWhatsAppOtpWebhook({ phone: user.phone, code: otpCode, name: user.name, email: cleanEmail })
+          .then((r) => { waOtpSent = Boolean(r?.success); })
+          .catch(() => {})
+      );
+    }
+    await Promise.all(resendTasks);
 
     res.json({
       status: 'OK',
-      message: 'Se ha reenviado un nuevo código de 6 dígitos a tu correo electrónico.'
+      message: waOtpSent
+        ? 'Se ha reenviado un nuevo código de 6 dígitos a tu correo y WhatsApp.'
+        : 'Se ha reenviado un nuevo código de 6 dígitos a tu correo electrónico.',
+      whatsappSent: waOtpSent
     });
   } catch (err) {
     console.error('Error al reenviar OTP:', err);
@@ -369,15 +416,29 @@ exports.login = async (req, res) => {
         [otpCode, expiresAt, user.id]
       );
 
-      await sendVerificationOtpEmail({
-        email: cleanEmail,
-        name: user.name,
-        code: otpCode
-      });
+      const loginOtpTasks = [
+        sendVerificationOtpEmail({
+          email: cleanEmail,
+          name: user.name,
+          code: otpCode
+        })
+      ];
+      let waOtpSent = false;
+      if (user.phone && String(user.phone).replace(/\D/g, '').length >= 9) {
+        loginOtpTasks.push(
+          sendWhatsAppOtpWebhook({ phone: user.phone, code: otpCode, name: user.name, email: cleanEmail })
+            .then((r) => { waOtpSent = Boolean(r?.success); })
+            .catch(() => {})
+        );
+      }
+      await Promise.all(loginOtpTasks);
 
       return res.status(403).json({
         status: 'UNVERIFIED',
-        message: 'Tu cuenta aún no ha sido verificada. Hemos enviado un nuevo código de 6 dígitos a tu correo.',
+        message: waOtpSent
+          ? 'Tu cuenta aún no ha sido verificada. Hemos enviado un nuevo código de 6 dígitos a tu correo y WhatsApp.'
+          : 'Tu cuenta aún no ha sido verificada. Hemos enviado un nuevo código de 6 dígitos a tu correo.',
+        whatsappSent: waOtpSent,
         email: cleanEmail
       });
     }
@@ -537,6 +598,15 @@ exports.socialLogin = async (req, res) => {
 
     const resolved = await resolveEffectiveModules(user);
     const staffTeams = await getUserStaffTeams(user.id);
+
+    captureMarketingContact({
+      full_name: user.name,
+      email: user.email,
+      phone: user.phone || '',
+      source_action: 'social_login',
+      provider: provider || 'social',
+      segment_tag: user.role || 'buyer'
+    }).catch(() => {});
 
     // Firmar JWT (30 días de vigencia)
     const token = jwt.sign(

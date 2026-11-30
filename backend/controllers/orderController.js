@@ -1,7 +1,7 @@
 const { query, pool } = require('../config/db');
 const { sendTicketEmail, sendPendingTransferEmail } = require('../services/emailService');
 const { sendPushToAdmins } = require('../services/pushService');
-const { sendWhatsAppTicketWebhook } = require('../services/whatsappService');
+const { sendWhatsAppTicketWebhook, captureMarketingContact } = require('../services/whatsappService');
 const { generateTicketImage } = require('../services/ticketImageService');
 const { verifyTransaction: verifyPayphoneGateway } = require('../services/payphoneService');
 const fs = require('fs');
@@ -431,6 +431,7 @@ exports.createOrder = async (req, res) => {
         sendWhatsAppTicketWebhook({
           numero_whatsapp_cliente: cleanWhatsapp,
           nombre_cliente: nombre,
+          email_cliente: email || '',
           nombre_evento: event.title,
           lugar_evento: event.venue,
           ticket_image_url: primaryImage,
@@ -438,6 +439,15 @@ exports.createOrder = async (req, res) => {
           total: finalAmount,
           localidad: desglose || targetLocalidad?.nombre || 'General'
         }).catch(err => console.error('Error en webhook de WhatsApp:', err));
+      } else {
+        captureMarketingContact({
+          full_name: nombre,
+          email: email || '',
+          phone: '',
+          source_action: 'ticket_purchase',
+          segment_tag: event.title,
+          metadata: { orden: newOrder.order_num, total: finalAmount }
+        }).catch(() => {});
       }
 
       sendPushToAdmins(
@@ -724,6 +734,7 @@ exports.updateOrderStatus = async (req, res) => {
           sendWhatsAppTicketWebhook({
             numero_whatsapp_cliente: order.customer_whatsapp,
             nombre_cliente: order.customer_name,
+            email_cliente: order.customer_email || '',
             nombre_evento: event.title,
             lugar_evento: event.venue,
             ticket_image_url: primaryImage,
@@ -731,6 +742,15 @@ exports.updateOrderStatus = async (req, res) => {
             total: order.amount_total,
             localidad: desglose || order.localidad_breakdown?.nombre || 'General'
           }).catch(err => console.error('Error al enviar WhatsApp Webhook:', err));
+        } else {
+          captureMarketingContact({
+            full_name: order.customer_name,
+            email: order.customer_email || '',
+            phone: '',
+            source_action: 'ticket_purchase',
+            segment_tag: event.title,
+            metadata: { orden: order.order_num, total: order.amount_total }
+          }).catch(() => {});
         }
       }
     }
@@ -914,6 +934,7 @@ exports.updateOrderStatus = async (req, res) => {
           sendWhatsAppTicketWebhook({
             numero_whatsapp_cliente: order.customer_whatsapp,
             nombre_cliente: order.customer_name,
+            email_cliente: order.customer_email || '',
             nombre_evento: event.title,
             lugar_evento: event.venue,
             ticket_image_url: primaryImage,
@@ -929,6 +950,7 @@ exports.updateOrderStatus = async (req, res) => {
                 sendWhatsAppTicketWebhook({
                   numero_whatsapp_cliente: order.customer_whatsapp,
                   nombre_cliente: order.customer_name,
+                  email_cliente: order.customer_email || '',
                   nombre_evento: event.title,
                   lugar_evento: event.venue,
                   ticket_image_url: extraImg.publicUrl,
@@ -939,6 +961,15 @@ exports.updateOrderStatus = async (req, res) => {
               }, i * 2000);
             }
           }
+        } else {
+          captureMarketingContact({
+            full_name: order.customer_name,
+            email: order.customer_email || '',
+            phone: '',
+            source_action: 'ticket_purchase',
+            segment_tag: event.title,
+            metadata: { orden: order.order_num, total: order.amount_total }
+          }).catch(() => {});
         }
       }
     }
