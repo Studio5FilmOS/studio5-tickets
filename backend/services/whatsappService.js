@@ -49,16 +49,28 @@ function postJsonWebhook(webhookUrl, payloadObj, userAgent = 'Studio5-Tickets-We
  */
 exports.sendWhatsAppTicketWebhook = async (payload) => {
   const webhookUrl = process.env.N8N_WHATSAPP_WEBHOOK_URL || 'https://studio5-n8n.twoxnx.easypanel.host/webhook/ticket-dispatch';
+  const ticketImg = payload.ticket_image_url || payload.url_del_ticket_pdf_o_qr;
+  const locText = payload.localidad || 'General';
   const res = await postJsonWebhook(webhookUrl, {
     numero_whatsapp_cliente: payload.numero_whatsapp_cliente,
     nombre_cliente: payload.nombre_cliente,
     email_cliente: payload.email_cliente || '',
     nombre_evento: payload.nombre_evento,
     lugar_evento: payload.lugar_evento || 'La Bota',
-    ticket_image_url: payload.ticket_image_url || payload.url_del_ticket_pdf_o_qr,
+    ticket_image_url: ticketImg,
     orden_numero: payload.orden_numero,
     total: payload.total,
-    localidad: payload.localidad || 'General',
+    localidad: locText,
+    meta_direct: true,
+    meta_template_name: process.env.META_TICKET_TEMPLATE_NAME || 'studio5_boleto_qr',
+    meta_template_language: 'es',
+    meta_header_image_url: ticketImg,
+    meta_body_params: [
+      payload.nombre_cliente || 'Espectador',
+      payload.nombre_evento || 'Evento Studio 5',
+      locText,
+      payload.orden_numero || ''
+    ],
     timestamp: new Date().toISOString()
   }, 'Studio5-Tickets-V2-Webhook', 10000);
 
