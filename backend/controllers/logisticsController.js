@@ -1,4 +1,66 @@
-const { query } = require('../config/db');
+const { query, pool } = require('../config/db');
+const { ensureReconciliationTables } = require('../services/logisticsReconciliationService');
+
+// Helper interno: resuelve todas las filas activas de un lote a partir de un ítem
+const resolveBatchRows = async (campaignId, item, clientQuery = query, lockRows = false) => {
+  const rawCodes = Array.isArray(item?.assigned_data?.batch_codes) && item.assigned_data.batch_codes.length > 0
+    ? item.assigned_data.batch_codes.map(c => String(c).trim()).filter(Boolean)
+    : [item.item_code];
+  if (!rawCodes.includes(item.item_code)) {
+    rawCodes.push(item.item_code);
+  }
+  const uniqueCodes = [...new Set(rawCodes)];
+
+  const res = await clientQuery(
+    `SELECT id, item_code, status, delivered_quantity, assigned_data, dispatched_at, received_at
+     FROM logistics_items
+     WHERE campaign_id = $1 AND item_code = ANY($2::varchar[])
+     ORDER BY item_code ASC${lockRows ? ' FOR UPDATE' : ''}`,
+    [campaignId, uniqueCodes]
+  );
+
+  const activeRows = (res.rows || []).filter(row => (
+    row.id === item.id ||
+    (row.status !== 'AVAILABLE' && (!Array.isArray(row.assigned_data?.batch_codes) || row.assigned_data.batch_codes.includes(item.item_code)))
+  ));
+
+  const receivedRows = activeRows.filter(r => r.status === 'RECEIVED');
+  const pendingRows = activeRows.filter(r => r.status === 'DISPATCHED');
+
+  return {
+    rows: activeRows,
+    total: activeRows.length,
+    receivedRows,
+    pendingRows,
+    receivedCount: receivedRows.length,
+    pendingCount: pendingRows.length
+  };
+};
+
+// Helper interno: desvincular un código liberado de los batch_codes de sus hermanos
+const detachFromBatchSiblings = async (campaignId, current) => {
+  const rawCodes = Array.isArray(current?.assigned_data?.batch_codes) ? current.assigned_data.batch_codes : [];
+  const remainingCodes = [...new Set(rawCodes.map(c => String(c).trim()).filter(c => c && c !== current.item_code))];
+  if (remainingCodes.length === 0) return;
+
+  await query(
+    `UPDATE logistics_items
+     SET assigned_data = jsonb_set(
+       jsonb_set(
+         COALESCE(assigned_data, '{}'::jsonb),
+         '{batch_codes}',
+         $3::jsonb
+       ),
+       '{cantidad}',
+       to_jsonb($4::integer)
+     )
+     WHERE campaign_id = $1
+       AND item_code = ANY($2::varchar[])
+       AND status <> 'AVAILABLE'
+       AND (assigned_data->'batch_codes') ? $5`,
+    [campaignId, remainingCodes, JSON.stringify(remainingCodes), remainingCodes.length, current.item_code]
+  );
+};
 
 // Obtener todas las campañas con métricas en tiempo real
 exports.getCampaigns = async (req, res) => {
@@ -8,10 +70,10 @@ exports.getCampaigns = async (req, res) => {
       SELECT 
         c.*,
         u.name as organizer_name,
-        COUNT(i.id) FILTER (WHERE i.status = 'AVAILABLE') as available_count,
-        COUNT(i.id) FILTER (WHERE i.status = 'DISPATCHED') as dispatched_count,
-        COALESCE(SUM(COALESCE(i.delivered_quantity, CASE WHEN i.status = 'RECEIVED' THEN 1 ELSE 0 END)), 0)::integer as received_count,
-        COUNT(i.id) as total_items_count
+        COUNT(i.id) FILTER (WHERE i.status = 'AVAILABLE')::integer as available_count,
+        COUNT(i.id) FILTER (WHERE i.status = 'DISPATCHED')::integer as dispatched_count,
+        COUNT(i.id) FILTER (WHERE i.status = 'RECEIVED')::integer as received_count,
+        COUNT(i.id)::integer as total_items_count
       FROM logistics_campaigns c
       LEFT JOIN users u ON c.organizer_id = u.id
       LEFT JOIN logistics_items i ON c.id = i.campaign_id
@@ -194,6 +256,114 @@ exports.getCampaignItems = async (req, res) => {
 
     const result = await query(sql, params);
 
+    // Enriquecer cada fila con unidades reales por sticker (0/1) y progreso real del lote
+    if (result.rows.length > 0) {
+      const hasMultiBatch = result.rows.some(
+        r => r.status !== 'AVAILABLE' && Array.isArray(r.assigned_data?.batch_codes) && r.assigned_data.batch_codes.length > 1
+      );
+
+      let batchStatusMap = new Map();
+      if (hasMultiBatch) {
+        if (result.rows.length > 250 || export_all === 'true') {
+          const allNonAvail = await query(
+            `SELECT item_code, status, assigned_data->'batch_codes' as batch_codes
+             FROM logistics_items
+             WHERE campaign_id = $1 AND status <> 'AVAILABLE'`,
+            [campaign_id]
+          );
+          batchStatusMap = new Map(allNonAvail.rows.map(r => [r.item_code, r]));
+        } else {
+          const codeSet = new Set();
+          for (const r of result.rows) {
+            if (r.status === 'AVAILABLE') continue;
+            codeSet.add(r.item_code);
+            if (Array.isArray(r.assigned_data?.batch_codes)) {
+              for (const c of r.assigned_data.batch_codes) {
+                if (c) codeSet.add(String(c).trim());
+              }
+            }
+          }
+          if (codeSet.size > 0) {
+            const sibRes = await query(
+              `SELECT item_code, status, assigned_data->'batch_codes' as batch_codes
+               FROM logistics_items
+               WHERE campaign_id = $1 AND item_code = ANY($2::varchar[])`,
+              [campaign_id, [...codeSet]]
+            );
+            batchStatusMap = new Map(sibRes.rows.map(r => [r.item_code, r]));
+          }
+        }
+      }
+
+      result.rows = result.rows.map(r => {
+        if (r.status === 'AVAILABLE') {
+          return {
+            ...r,
+            unit_assigned: 0,
+            unit_delivered: 0,
+            unit_pending: 0,
+            batch_total: 0,
+            batch_delivered: 0,
+            batch_pending: 0
+          };
+        }
+
+        const unitAssigned = 1;
+        const unitDelivered = r.status === 'RECEIVED' ? 1 : 0;
+        const unitPending = r.status === 'DISPATCHED' ? 1 : 0;
+
+        const rawCodes = Array.isArray(r.assigned_data?.batch_codes) && r.assigned_data.batch_codes.length > 1
+          ? [...new Set(r.assigned_data.batch_codes.map(c => String(c).trim()).filter(Boolean))]
+          : null;
+
+        if (!rawCodes) {
+          return {
+            ...r,
+            unit_assigned: unitAssigned,
+            unit_delivered: unitDelivered,
+            unit_pending: unitPending,
+            batch_total: 1,
+            batch_delivered: unitDelivered,
+            batch_pending: unitPending
+          };
+        }
+
+        if (!rawCodes.includes(r.item_code)) rawCodes.push(r.item_code);
+        let batchTotal = 0;
+        let batchDelivered = 0;
+        let batchPending = 0;
+
+        for (const code of rawCodes) {
+          const sib = batchStatusMap.get(code);
+          if (!sib) continue;
+          const sameBatch = code === r.item_code || (
+            sib.status !== 'AVAILABLE' &&
+            (!Array.isArray(sib.batch_codes) || sib.batch_codes.includes(r.item_code))
+          );
+          if (!sameBatch) continue;
+          batchTotal += 1;
+          if (sib.status === 'RECEIVED') batchDelivered += 1;
+          else if (sib.status === 'DISPATCHED') batchPending += 1;
+        }
+
+        if (batchTotal === 0) {
+          batchTotal = 1;
+          batchDelivered = unitDelivered;
+          batchPending = unitPending;
+        }
+
+        return {
+          ...r,
+          unit_assigned: unitAssigned,
+          unit_delivered: unitDelivered,
+          unit_pending: unitPending,
+          batch_total: batchTotal,
+          batch_delivered: batchDelivered,
+          batch_pending: batchPending
+        };
+      });
+    }
+
     // Contar total con los mismos filtros
     let countSql = 'SELECT COUNT(*) FROM logistics_items i WHERE i.campaign_id = $1';
     const countParams = [campaign_id];
@@ -322,19 +492,52 @@ exports.lookupItem = async (req, res) => {
     }
 
     const item = result.rows[0];
-    const assignedQty = item.assigned_data?.cantidad ? parseInt(item.assigned_data.cantidad, 10) : 1;
-    const deliveredQty = parseInt(item.delivered_quantity || (item.status === 'RECEIVED' ? assignedQty : 0), 10);
+    if (item.status === 'AVAILABLE') {
+      return res.json({
+        status: 'OK',
+        item: {
+          id: item.id,
+          item_code: item.item_code,
+          status: 'AVAILABLE',
+          item_status: 'AVAILABLE',
+          assigned_data: null,
+          total_quantity: 0,
+          delivered_quantity: 0,
+          pending_quantity: 0,
+          batch_codes: [],
+          pending_codes: [],
+          received_codes: [],
+          batch_items: [],
+          dispatched_at: item.dispatched_at,
+          received_at: item.received_at,
+          campaign_name: item.campaign_name,
+          items_breakdown: item.items_breakdown || []
+        }
+      });
+    }
+
+    const batch = await resolveBatchRows(campaign_id, item);
 
     res.json({
       status: 'OK',
       item: {
         id: item.id,
         item_code: item.item_code,
-        status: item.status, // AVAILABLE, DISPATCHED, RECEIVED
+        status: batch.pendingCount > 0 ? 'DISPATCHED' : 'RECEIVED',
+        item_status: item.status,
         assigned_data: item.assigned_data || null,
-        total_quantity: assignedQty,
-        delivered_quantity: deliveredQty,
-        pending_quantity: Math.max(0, assignedQty - deliveredQty),
+        total_quantity: batch.total,
+        delivered_quantity: batch.receivedCount,
+        pending_quantity: batch.pendingCount,
+        batch_codes: batch.rows.map(r => r.item_code),
+        pending_codes: batch.pendingRows.map(r => r.item_code),
+        received_codes: batch.receivedRows.map(r => r.item_code),
+        batch_items: batch.rows.map(r => ({
+          id: r.id,
+          item_code: r.item_code,
+          status: r.status,
+          received_at: r.received_at
+        })),
         dispatched_at: item.dispatched_at,
         received_at: item.received_at,
         campaign_name: item.campaign_name,
@@ -393,9 +596,10 @@ exports.dispatchItems = async (req, res) => {
   const hasScatteredCodes = Array.isArray(item_codes) && item_codes.length > 0;
   const countToAssign = hasScatteredCodes ? item_codes.length : Math.max(1, parseInt(quantity, 10));
 
+  let client;
   try {
     const normalizedScattered = hasScatteredCodes
-      ? [...new Set(item_codes.map(c => String(c).trim().padStart(4, '0')).filter(Boolean))]
+      ? [...new Set(item_codes.map(c => String(c).trim().replace(/^#/, '').padStart(4, '0')).filter(Boolean))]
       : [];
     const cleanStart = !hasScatteredCodes && start_code ? String(start_code).trim().padStart(4, '0') : null;
 
@@ -441,14 +645,16 @@ exports.dispatchItems = async (req, res) => {
       }
     }
 
-    await query('BEGIN');
+    client = await pool.connect();
+    await client.query('BEGIN');
 
     let itemsResult;
     if (hasScatteredCodes) {
-      const foundRes = await query(
+      const foundRes = await client.query(
         `SELECT id, item_code, status FROM logistics_items
          WHERE campaign_id = $1 AND item_code = ANY($2::text[])
-         ORDER BY item_code ASC`,
+         ORDER BY item_code ASC
+         FOR UPDATE`,
         [campaign_id, normalizedScattered]
       );
 
@@ -457,27 +663,28 @@ exports.dispatchItems = async (req, res) => {
       const unavailable = foundRes.rows.filter(r => r.status !== 'AVAILABLE').map(r => `#${r.item_code} (${r.status})`);
 
       if (missing.length > 0 || unavailable.length > 0) {
-        await query('ROLLBACK');
+        await client.query('ROLLBACK');
         const parts = [];
         if (missing.length > 0) parts.push(`No existen: ${missing.map(c => `#${c}`).join(', ')}`);
         if (unavailable.length > 0) parts.push(`Ya usados: ${unavailable.join(', ')}`);
         return res.status(400).json({
           status: 'ERROR',
-          message: `No se pudieron asignar todos los códigos dispersos. ${parts.join(' | ')}`
+          message: `No se pudieron asignar todos los códigos seleccionados. ${parts.join(' | ')}`
         });
       }
       itemsResult = { rows: foundRes.rows };
     } else {
       // Buscar disponibles secuenciales a partir de start_code
-      itemsResult = await query(
+      itemsResult = await client.query(
         `SELECT id, item_code FROM logistics_items 
          WHERE campaign_id = $1 AND status = 'AVAILABLE' AND item_code >= $2 
-         ORDER BY item_code ASC LIMIT $3`,
+         ORDER BY item_code ASC LIMIT $3
+         FOR UPDATE`,
         [campaign_id, cleanStart, countToAssign]
       );
 
       if (itemsResult.rows.length < countToAssign) {
-        await query('ROLLBACK');
+        await client.query('ROLLBACK');
         return res.status(400).json({ 
           status: 'ERROR', 
           message: `Solo se encontraron ${itemsResult.rows.length} códigos consecutivos disponibles.` 
@@ -496,9 +703,9 @@ exports.dispatchItems = async (req, res) => {
     };
 
     const targetStatus = immediate_delivery ? 'RECEIVED' : 'DISPATCHED';
-    const deliveredQty = immediate_delivery ? effectiveQty : 0;
+    const deliveredQty = immediate_delivery ? 1 : 0;
 
-    await query(
+    await client.query(
       `UPDATE logistics_items 
        SET status = $1, 
            assigned_data = $2, 
@@ -511,7 +718,7 @@ exports.dispatchItems = async (req, res) => {
       [targetStatus, JSON.stringify(mergedData), deliveredQty, staff_id, immediate_delivery, idsToUpdate]
     );
 
-    await query('COMMIT');
+    await client.query('COMMIT');
     res.json({ 
       status: 'OK', 
       message: immediate_delivery 
@@ -523,19 +730,24 @@ exports.dispatchItems = async (req, res) => {
       batch_codes: batchCodes
     });
   } catch (error) {
-    await query('ROLLBACK');
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
     res.status(500).json({ status: 'ERROR', message: error.message });
+  } finally {
+    if (client) client.release();
   }
 };
 
-// Validar Recepción / Canje de un código con selector de cantidad
+// Validar Recepción / Canje de un código con selector individual o de cantidad (1 sticker = 1 unidad física)
 exports.receiveItem = async (req, res) => {
-  const { item_code, campaign_id, quantity_to_deliver = 1 } = req.body;
+  const { item_code, item_codes, campaign_id, quantity_to_deliver = 1 } = req.body;
   const user = req.user;
   const staff_id = user?.id || null;
 
+  let client;
   try {
-    const rawCode = item_code.trim();
+    const rawCode = String(item_code || '').trim();
     const padded = rawCode.padStart(4, '0');
 
     // 1. Validar restricción de lotes para personal de Staff
@@ -558,104 +770,166 @@ exports.receiveItem = async (req, res) => {
       }
     }
 
-    const itemResult = await query(
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const itemResult = await client.query(
       `SELECT i.*, c.name as campaign_name, c.items_breakdown 
        FROM logistics_items i
        JOIN logistics_campaigns c ON i.campaign_id = c.id
-       WHERE i.campaign_id = $1 AND (i.item_code = $2 OR i.item_code = $3)`,
+       WHERE i.campaign_id = $1 AND (i.item_code = $2 OR i.item_code = $3)
+       FOR UPDATE OF i`,
       [campaign_id, rawCode, padded]
     );
 
     if (itemResult.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ status: 'ERROR', message: 'Código no encontrado en esta campaña.' });
     }
 
     const item = itemResult.rows[0];
-    const totalAssigned = item.assigned_data?.cantidad ? parseInt(item.assigned_data.cantidad, 10) : 1;
-    const currentDelivered = parseInt(item.delivered_quantity || (item.status === 'RECEIVED' ? totalAssigned : 0), 10);
+    if (item.status === 'AVAILABLE') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'ERROR', message: 'Este código aún no ha sido asignado a ningún beneficiario.' });
+    }
 
-    if (currentDelivered >= totalAssigned && item.status === 'RECEIVED') {
-      return res.status(400).json({ 
-        status: 'ALREADY_RECEIVED', 
+    const batch = await resolveBatchRows(campaign_id, item, (t, p) => client.query(t, p), true);
+    if (batch.pendingRows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'ALREADY_RECEIVED',
         message: '⚠️ Este código ya fue validado y entregado en su totalidad anteriormente.',
         received_at: item.received_at,
         assigned_data: item.assigned_data,
-        total_quantity: totalAssigned,
-        delivered_quantity: currentDelivered,
+        total_quantity: batch.total,
+        delivered_quantity: batch.receivedCount,
         items_breakdown: item.items_breakdown
       });
     }
 
-    const toDeliver = Math.max(1, parseInt(quantity_to_deliver, 10));
-    const newDelivered = Math.min(totalAssigned, currentDelivered + toDeliver);
-    const isCompleted = newDelivered >= totalAssigned;
-    const newStatus = isCompleted ? 'RECEIVED' : 'DISPATCHED';
+    let rowsToMark;
+    let remainingPending;
 
-    await query(
-      `UPDATE logistics_items 
-       SET status = $1, delivered_quantity = $2, received_at = NOW(), received_by = $3 
-       WHERE id = $4`,
-      [newStatus, newDelivered, staff_id, item.id]
+    if (Array.isArray(item_codes) && item_codes.length > 0) {
+      const requestedRaw = [...new Set(item_codes.map(c => String(c).trim().replace(/^#/, '')).filter(Boolean))];
+      const pendingByCode = new Map(batch.pendingRows.map(r => [r.item_code, r]));
+      const invalidCodes = [];
+      const matchedRows = [];
+      const matchedIds = new Set();
+
+      for (const reqCode of requestedRaw) {
+        const paddedReq = reqCode.padStart(4, '0');
+        const rowMatch = pendingByCode.get(reqCode) || pendingByCode.get(paddedReq);
+        if (!rowMatch) {
+          invalidCodes.push(`#${paddedReq}`);
+        } else if (!matchedIds.has(rowMatch.id)) {
+          matchedIds.add(rowMatch.id);
+          matchedRows.push(rowMatch);
+        }
+      }
+
+      if (invalidCodes.length > 0 || matchedRows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          status: 'ERROR',
+          message: `Los códigos ${invalidCodes.join(', ')} ya fueron entregados o no pertenecen a los pendientes de este lote.`
+        });
+      }
+
+      rowsToMark = matchedRows;
+      remainingPending = batch.pendingRows.filter(r => !matchedIds.has(r.id));
+    } else {
+      const toDeliver = Math.min(batch.pendingRows.length, Math.max(1, parseInt(quantity_to_deliver, 10) || 1));
+      const orderedPending = item.status === 'DISPATCHED'
+        ? [
+            ...batch.pendingRows.filter(r => r.id === item.id),
+            ...batch.pendingRows.filter(r => r.id !== item.id)
+          ]
+        : batch.pendingRows;
+
+      rowsToMark = orderedPending.slice(0, toDeliver);
+      remainingPending = orderedPending.slice(toDeliver);
+    }
+
+    const idsToMark = rowsToMark.map(r => r.id);
+
+    await client.query(
+      `UPDATE logistics_items
+       SET status = 'RECEIVED', delivered_quantity = 1, received_at = NOW(), received_by = $1
+       WHERE id = ANY($2::uuid[])`,
+      [staff_id, idsToMark]
     );
 
-    // Si tiene items agrupados en batch_codes, sincronizar estado del lote
-    if (item.assigned_data?.batch_codes && Array.isArray(item.assigned_data.batch_codes) && isCompleted) {
-      await query(
-        `UPDATE logistics_items 
-         SET status = 'RECEIVED', delivered_quantity = 1, received_at = NOW(), received_by = $1 
-         WHERE campaign_id = $2 AND item_code = ANY($3::varchar[])`,
-        [staff_id, campaign_id, item.assigned_data.batch_codes]
+    if (remainingPending.length > 0) {
+      const remainingIds = remainingPending.map(r => r.id);
+      await client.query(
+        `UPDATE logistics_items
+         SET delivered_quantity = 0
+         WHERE id = ANY($1::uuid[]) AND COALESCE(delivered_quantity, 0) <> 0`,
+        [remainingIds]
       );
     }
 
-    res.json({ 
-      status: 'OK', 
-      message: isCompleted 
-        ? '¡Entrega total completada exitosamente!' 
-        : `Entrega parcial registrada: ${newDelivered} de ${totalAssigned}.`, 
-      delivered_now: toDeliver,
+    await client.query('COMMIT');
+
+    const newDelivered = batch.receivedCount + rowsToMark.length;
+    const totalAssigned = batch.total;
+    const remainingCount = Math.max(0, totalAssigned - newDelivered);
+    const isCompleted = newDelivered >= totalAssigned;
+
+    res.json({
+      status: 'OK',
+      message: isCompleted
+        ? '¡Entrega total completada exitosamente!'
+        : `Entrega parcial registrada: ${newDelivered} de ${totalAssigned}. Quedan ${remainingCount} pendientes.`,
+      delivered_now: rowsToMark.length,
+      delivered_codes: rowsToMark.map(r => r.item_code),
       total_delivered: newDelivered,
       total_assigned: totalAssigned,
+      remaining_pending: remainingCount,
       is_completed: isCompleted,
       assigned_data: item.assigned_data,
       items_breakdown: item.items_breakdown
     });
   } catch (error) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
     res.status(500).json({ status: 'ERROR', message: error.message });
+  } finally {
+    if (client) client.release();
   }
 };
 
-// Obtener métricas en tiempo real de la campaña (con soporte exacto para entregas parciales)
+// Obtener métricas en tiempo real de la campaña (1 sticker = 1 unidad física)
 exports.getMetrics = async (req, res) => {
   const { campaign_id } = req.params;
 
   try {
     const statsResult = await query(
       `SELECT 
-        COUNT(*) as total_items,
-        COUNT(*) FILTER (WHERE status = 'AVAILABLE') as available_count,
-        COUNT(*) FILTER (WHERE status = 'DISPATCHED') as dispatched_count,
-        COUNT(*) FILTER (WHERE status = 'RECEIVED') as received_completed_count,
-        COALESCE(SUM(COALESCE(delivered_quantity, CASE WHEN status = 'RECEIVED' THEN 1 ELSE 0 END)), 0)::integer as total_delivered_units,
-        COALESCE(SUM(CASE WHEN status IN ('DISPATCHED', 'RECEIVED') THEN COALESCE((assigned_data->>'cantidad')::integer, 1) ELSE 0 END), 0)::integer as total_assigned_units
+        COUNT(*)::integer as total_items,
+        COUNT(*) FILTER (WHERE status = 'AVAILABLE')::integer as available_count,
+        COUNT(*) FILTER (WHERE status = 'DISPATCHED')::integer as dispatched_count,
+        COUNT(*) FILTER (WHERE status = 'RECEIVED')::integer as received_count
        FROM logistics_items 
        WHERE campaign_id = $1`,
       [campaign_id]
     );
 
     const row = statsResult.rows[0];
-    const deliveredUnits = parseInt(row.total_delivered_units, 10);
-    const assignedUnits = parseInt(row.total_assigned_units, 10);
-    const totalItems = parseInt(row.total_items, 10);
+    const availableCount = parseInt(row.available_count, 10) || 0;
+    const dispatchedCount = parseInt(row.dispatched_count, 10) || 0;
+    const receivedCount = parseInt(row.received_count, 10) || 0;
+    const totalItems = parseInt(row.total_items, 10) || 0;
 
     const metrics = {
       TOTAL: totalItems,
-      AVAILABLE: parseInt(row.available_count, 10),
-      DISPATCHED: parseInt(row.dispatched_count, 10),
-      // Mapeo retrocompatible para interfaces que leen RECEIVED:
-      RECEIVED: deliveredUnits,
-      TOTAL_DELIVERED_UNITS: deliveredUnits,
-      TOTAL_ASSIGNED_UNITS: assignedUnits,
+      AVAILABLE: availableCount,
+      DISPATCHED: dispatchedCount,
+      RECEIVED: receivedCount,
+      TOTAL_DELIVERED_UNITS: receivedCount,
+      TOTAL_ASSIGNED_UNITS: dispatchedCount + receivedCount,
       TOTAL_ITEMS: totalItems
     };
 
@@ -690,7 +964,7 @@ exports.getPublicCampaign = async (req, res) => {
 // Editar un registro individual de canasta/artículo (Admin, Organizador dueño, o Staff autorizado)
 exports.updateItemRecord = async (req, res) => {
   const { id } = req.params;
-  const { nombre, celular, notas, status, delivered_quantity } = req.body;
+  const { nombre, celular, notas, status } = req.body;
   const user = req.user;
 
   try {
@@ -726,6 +1000,7 @@ exports.updateItemRecord = async (req, res) => {
          RETURNING *`,
         [id]
       );
+      await detachFromBatchSiblings(current.campaign_id, current);
       return res.json({ status: 'OK', message: 'Registro liberado a Disponible.', data: updated.rows[0] });
     }
 
@@ -737,10 +1012,8 @@ exports.updateItemRecord = async (req, res) => {
       ...(notas !== undefined ? { notas: notas.trim() } : {})
     };
 
-    const maxQty = parseInt(nextData.cantidad || 1, 10);
-    const nextDelivered = delivered_quantity !== undefined
-      ? Math.max(0, Math.min(maxQty, parseInt(delivered_quantity, 10) || 0))
-      : (targetStatus === 'RECEIVED' ? maxQty : parseInt(current.delivered_quantity || 0, 10));
+    // Invariante estricta: 1 sticker = 1 unidad (DISPATCHED=0, RECEIVED=1)
+    const nextDelivered = targetStatus === 'RECEIVED' ? 1 : 0;
 
     const updated = await query(
       `UPDATE logistics_items
@@ -774,8 +1047,8 @@ exports.deleteItemRecord = async (req, res) => {
 
     const ownerId = user.role === 'staff' ? user.workgroup_organizer_id : user.id;
     const checkSql = user.role === 'admin'
-      ? `SELECT i.id, i.campaign_id, i.item_code FROM logistics_items i JOIN logistics_campaigns c ON i.campaign_id = c.id WHERE i.id = $1`
-      : `SELECT i.id, i.campaign_id, i.item_code FROM logistics_items i JOIN logistics_campaigns c ON i.campaign_id = c.id WHERE i.id = $1 AND c.organizer_id = $2`;
+      ? `SELECT i.id, i.campaign_id, i.item_code, i.assigned_data FROM logistics_items i JOIN logistics_campaigns c ON i.campaign_id = c.id WHERE i.id = $1`
+      : `SELECT i.id, i.campaign_id, i.item_code, i.assigned_data FROM logistics_items i JOIN logistics_campaigns c ON i.campaign_id = c.id WHERE i.id = $1 AND c.organizer_id = $2`;
     const checkParams = user.role === 'admin' ? [id] : [id, ownerId];
 
     const itemRes = await query(checkSql, checkParams);
@@ -796,8 +1069,146 @@ exports.deleteItemRecord = async (req, res) => {
        WHERE id = $1`,
       [id]
     );
+    await detachFromBatchSiblings(item.campaign_id, item);
 
     res.json({ status: 'OK', message: `Código #${item.item_code} limpiado. Ahora vuelve a estar Disponible.` });
+  } catch (error) {
+    res.status(500).json({ status: 'ERROR', message: error.message });
+  }
+};
+
+// Obtener reporte exacto de cuadre / auditoría de reconciliación para entregar al cliente
+exports.getReconciliationReport = async (req, res) => {
+  const { campaign_id } = req.params;
+  const user = req.user;
+
+  try {
+    await ensureReconciliationTables();
+
+    const campSql = user?.role === 'admin'
+      ? `SELECT id, name, total_items, organizer_id FROM logistics_campaigns WHERE id = $1`
+      : `SELECT id, name, total_items, organizer_id FROM logistics_campaigns WHERE id = $1 AND organizer_id = $2`;
+    const campParams = user?.role === 'admin' ? [campaign_id] : [campaign_id, user.id];
+
+    const campRes = await query(campSql, campParams);
+    if (campRes.rows.length === 0) {
+      return res.status(404).json({ status: 'ERROR', message: 'Campaña no encontrada o sin permisos.' });
+    }
+    const campaign = campRes.rows[0];
+
+    const metricsRes = await query(
+      `SELECT
+        COUNT(*)::integer AS total,
+        COUNT(*) FILTER (WHERE status = 'AVAILABLE')::integer AS available,
+        COUNT(*) FILTER (WHERE status = 'DISPATCHED')::integer AS dispatched,
+        COUNT(*) FILTER (WHERE status = 'RECEIVED')::integer AS received
+       FROM logistics_items
+       WHERE campaign_id = $1`,
+      [campaign_id]
+    );
+    const m = metricsRes.rows[0] || { total: 0, available: 0, dispatched: 0, received: 0 };
+    const currentMetrics = {
+      TOTAL: parseInt(m.total, 10) || 0,
+      AVAILABLE: parseInt(m.available, 10) || 0,
+      DISPATCHED: parseInt(m.dispatched, 10) || 0,
+      RECEIVED: parseInt(m.received, 10) || 0,
+      discrepancy: ((parseInt(m.available, 10) || 0) + (parseInt(m.dispatched, 10) || 0) + (parseInt(m.received, 10) || 0)) - (parseInt(m.total, 10) || 0)
+    };
+
+    const runRes = await query(
+      `SELECT * FROM logistics_reconciliation_runs
+       WHERE campaign_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [campaign_id]
+    );
+    const latestRun = runRes.rows[0] || null;
+
+    const auditRes = latestRun
+      ? await query(
+          `SELECT * FROM logistics_reconciliation_audit
+           WHERE campaign_id = $1 AND migration_key = $2
+           ORDER BY ABS(discrepancy_delta) DESC, item_code ASC`,
+          [campaign_id, latestRun.migration_key]
+        )
+      : await query(
+          `SELECT * FROM logistics_reconciliation_audit
+           WHERE campaign_id = $1
+           ORDER BY ABS(discrepancy_delta) DESC, item_code ASC`,
+          [campaign_id]
+        );
+    const affectedRecords = auditRes.rows || [];
+
+    const groupedMap = new Map();
+    for (const row of affectedRecords) {
+      const nombre = (row.beneficiario || '').trim() || 'Sin nombre';
+      const celular = (row.celular || '').trim();
+      const key = `${nombre.toLowerCase()}||${celular}`;
+      if (!groupedMap.has(key)) {
+        groupedMap.set(key, {
+          beneficiario: nombre,
+          celular,
+          total_affected_codes: 0,
+          codes: [],
+          total_discrepancy_delta: 0,
+          anomaly_types: [],
+          notesList: []
+        });
+      }
+      const g = groupedMap.get(key);
+      g.total_affected_codes += 1;
+      if (!g.codes.includes(row.item_code)) g.codes.push(row.item_code);
+      g.total_discrepancy_delta += parseInt(row.discrepancy_delta || 0, 10);
+      if (row.anomaly_type && !g.anomaly_types.includes(row.anomaly_type)) {
+        g.anomaly_types.push(row.anomaly_type);
+      }
+      if (row.notes && !g.notesList.includes(row.notes)) {
+        g.notesList.push(row.notes);
+      }
+    }
+
+    const affectedByBeneficiary = [...groupedMap.values()]
+      .map(g => ({
+        beneficiario: g.beneficiario,
+        celular: g.celular,
+        total_affected_codes: g.total_affected_codes,
+        codes: g.codes.sort(),
+        total_discrepancy_delta: g.total_discrepancy_delta,
+        anomaly_types: g.anomaly_types,
+        summary: g.notesList.join(' | ')
+      }))
+      .sort((a, b) => Math.abs(b.total_discrepancy_delta) - Math.abs(a.total_discrepancy_delta) || a.beneficiario.localeCompare(b.beneficiario));
+
+    const liveAnomaliesRes = await query(
+      `SELECT item_code, status, delivered_quantity,
+              assigned_data->>'nombre' AS beneficiario,
+              assigned_data->>'celular' AS celular
+       FROM logistics_items
+       WHERE campaign_id = $1
+         AND (
+           (status = 'DISPATCHED' AND COALESCE(delivered_quantity, 0) <> 0)
+           OR (status = 'RECEIVED' AND COALESCE(delivered_quantity, 1) <> 1)
+           OR (status = 'AVAILABLE' AND COALESCE(delivered_quantity, 0) <> 0)
+         )
+       ORDER BY item_code ASC`,
+      [campaign_id]
+    );
+
+    res.json({
+      status: 'OK',
+      data: {
+        campaign: {
+          id: campaign.id,
+          name: campaign.name,
+          total_items: campaign.total_items
+        },
+        current_metrics: currentMetrics,
+        latest_run: latestRun,
+        affected_records: affectedRecords,
+        affected_by_beneficiary: affectedByBeneficiary,
+        live_anomalies: liveAnomaliesRes.rows || []
+      }
+    });
   } catch (error) {
     res.status(500).json({ status: 'ERROR', message: error.message });
   }

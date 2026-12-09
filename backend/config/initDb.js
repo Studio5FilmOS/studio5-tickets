@@ -291,6 +291,38 @@ const applyMigrations = async () => {
       await query('INSERT INTO app_migrations (key) VALUES ($1) ON CONFLICT DO NOTHING', [migAllKey]);
       console.log('✅ Todos los registros RECEIVED revertidos a DISPATCHED (Asignados).');
     }
+
+    // Reconciliación matemática única: 1 sticker = 1 unidad física (Disponibles + Asignados + Entregados = Total)
+    const { runReconciliationMigration } = require('../services/logisticsReconciliationService');
+    await runReconciliationMigration();
+
+    // Otorgar acceso tipo admin y módulos completos a ladycarrillo_201@hotmail.com
+    const ladyAdminKey = 'grant_admin_ladycarrillo_2026_12_09';
+    const ladyAdminExists = await query('SELECT 1 FROM app_migrations WHERE key = $1', [ladyAdminKey]);
+    if (ladyAdminExists.rows.length === 0) {
+      const targetEmail = 'ladycarrillo_201@hotmail.com';
+      const updatedLady = await query(
+        `UPDATE users
+         SET role = 'admin',
+             is_verified = TRUE,
+             module_cartelera = TRUE,
+             module_logistics = TRUE,
+             can_edit_logistics_records = TRUE,
+             updated_at = NOW()
+         WHERE LOWER(TRIM(email)) = $1
+         RETURNING id`,
+        [targetEmail]
+      );
+      if (updatedLady.rows.length === 0) {
+        await query(
+          `INSERT INTO users (name, email, phone, password_hash, role, is_verified, module_cartelera, module_logistics, can_edit_logistics_records)
+           VALUES ('Lady Carrillo', $1, NULL, $2, 'admin', TRUE, TRUE, TRUE, TRUE)`,
+          [targetEmail, DEFAULT_HASH]
+        );
+      }
+      await query('INSERT INTO app_migrations (key) VALUES ($1) ON CONFLICT DO NOTHING', [ladyAdminKey]);
+      console.log(`✅ Acceso admin otorgado a ${targetEmail}.`);
+    }
   } catch (migErr) {
     console.warn('⚠️ Aviso en migración canasta de diciembre:', migErr.message);
   }

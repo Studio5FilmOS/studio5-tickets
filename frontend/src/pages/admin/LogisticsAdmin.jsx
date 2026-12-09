@@ -7,7 +7,7 @@ import {
   Package, Plus, Printer, Users, Palette, Settings, 
   Trash2, CheckCircle2, Clock, Check, ExternalLink, Tv,
   ChevronDown, ChevronUp, Layers, Hash, Calendar, ArrowRight,
-  FileSpreadsheet, Download, Search, X, ClipboardList, Filter,
+  FileSpreadsheet, Search, X, ClipboardList, Filter,
   ChevronLeft, Phone, Edit
 } from 'lucide-react';
 
@@ -48,8 +48,7 @@ const LogisticsAdmin = () => {
         nombre: editingRecord.nombre,
         celular: editingRecord.celular,
         notas: editingRecord.notas,
-        status: editingRecord.status,
-        delivered_quantity: editingRecord.delivered_quantity
+        status: editingRecord.status
       });
       if (res.data?.status === 'OK') {
         const updatedItem = res.data.data;
@@ -171,21 +170,27 @@ const LogisticsAdmin = () => {
         'Estado',
         'Beneficiario',
         'Celular',
-        'Cantidad Asignada',
-        'Cantidad Entregada',
-        'Pendiente',
+        'Canasta Asignada',
+        'Canasta Entregada',
+        'Canasta Pendiente',
+        'Lote Total',
+        'Lote Entregadas',
+        'Lote Pendientes',
         'Fecha Despacho',
         'Despachado Por',
         'Fecha Entrega',
         'Entregado Por'
       ];
 
-      const clean = (val) => `"${String(val || '').replace(/"/g, '""')}"`;
+      const clean = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
 
       const rows = items.map(item => {
-        const assigned = item.assigned_data?.cantidad ? parseInt(item.assigned_data.cantidad, 10) : (item.status === 'AVAILABLE' ? 0 : 1);
-        const delivered = parseInt(item.delivered_quantity || (item.status === 'RECEIVED' ? assigned : 0), 10);
-        const pending = Math.max(0, assigned - delivered);
+        const unitAssigned = item.unit_assigned !== undefined ? item.unit_assigned : (item.status === 'AVAILABLE' ? 0 : 1);
+        const unitDelivered = item.unit_delivered !== undefined ? item.unit_delivered : (item.status === 'RECEIVED' ? 1 : 0);
+        const unitPending = item.unit_pending !== undefined ? item.unit_pending : (item.status === 'DISPATCHED' ? 1 : 0);
+        const batchTotal = item.batch_total !== undefined ? item.batch_total : unitAssigned;
+        const batchDelivered = item.batch_delivered !== undefined ? item.batch_delivered : unitDelivered;
+        const batchPending = item.batch_pending !== undefined ? item.batch_pending : unitPending;
         const statusLabel = item.status === 'RECEIVED' ? 'Entregado' : item.status === 'DISPATCHED' ? 'Asignado / En Proceso' : 'Disponible';
 
         return [
@@ -193,9 +198,12 @@ const LogisticsAdmin = () => {
           clean(statusLabel),
           clean(item.assigned_data?.nombre || ''),
           clean(item.assigned_data?.celular || ''),
-          clean(assigned),
-          clean(delivered),
-          clean(pending),
+          clean(unitAssigned),
+          clean(unitDelivered),
+          clean(unitPending),
+          clean(batchTotal),
+          clean(batchDelivered),
+          clean(batchPending),
           clean(item.dispatched_at ? new Date(item.dispatched_at).toLocaleString('es-EC') : ''),
           clean(item.dispatched_by_name || ''),
           clean(item.received_at ? new Date(item.received_at).toLocaleString('es-EC') : ''),
@@ -999,8 +1007,10 @@ const LogisticsAdmin = () => {
                   </thead>
                   <tbody>
                     {records.map(row => {
-                      const assigned = row.assigned_data?.cantidad ? parseInt(row.assigned_data.cantidad, 10) : (row.status === 'AVAILABLE' ? 0 : 1);
-                      const delivered = parseInt(row.delivered_quantity || (row.status === 'RECEIVED' ? assigned : 0), 10);
+                      const unitAssigned = row.unit_assigned !== undefined ? row.unit_assigned : (row.status === 'AVAILABLE' ? 0 : 1);
+                      const unitDelivered = row.unit_delivered !== undefined ? row.unit_delivered : (row.status === 'RECEIVED' ? 1 : 0);
+                      const batchTotal = row.batch_total !== undefined ? row.batch_total : unitAssigned;
+                      const batchDelivered = row.batch_delivered !== undefined ? row.batch_delivered : unitDelivered;
                       const isComplete = row.status === 'RECEIVED';
                       const isDispatched = row.status === 'DISPATCHED';
 
@@ -1034,7 +1044,12 @@ const LogisticsAdmin = () => {
                             </span>
                           </td>
                           <td style={{ padding: '12px 14px', color: '#fff', fontWeight: 700 }}>
-                            {delivered} / {assigned}
+                            <div>{unitDelivered} / {unitAssigned}</div>
+                            {batchTotal > 1 && (
+                              <div style={{ fontSize: '0.7rem', color: 'var(--accent)', fontWeight: 600 }}>
+                                Lote: {batchDelivered}/{batchTotal}
+                              </div>
+                            )}
                           </td>
                           <td style={{ padding: '12px 14px', color: 'var(--text-muted)', fontSize: '0.75rem' }}>
                             {row.received_by_name ? `Entregado por: ${row.received_by_name}` : row.dispatched_by_name ? `Despachado por: ${row.dispatched_by_name}` : '-'}
@@ -1049,9 +1064,7 @@ const LogisticsAdmin = () => {
                                   nombre: row.assigned_data?.nombre || '',
                                   celular: row.assigned_data?.celular || '',
                                   notas: row.assigned_data?.notas || '',
-                                  status: row.status,
-                                  delivered_quantity: delivered,
-                                  max_quantity: Math.max(1, assigned)
+                                  status: row.status
                                 })}
                                 title="Editar registro"
                                 style={{
@@ -1187,23 +1200,10 @@ const LogisticsAdmin = () => {
                   <option value="DISPATCHED">Asignado / En Proceso</option>
                   <option value="RECEIVED">Entregado</option>
                 </select>
+                <span style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                  Cada código representa 1 unidad física: Disponible (0), Asignado (pendiente) o Entregado (1).
+                </span>
               </div>
-
-              {editingRecord.status !== 'AVAILABLE' && (
-                <div>
-                  <label style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
-                    Unidades Entregadas (máx. {editingRecord.max_quantity}):
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    max={editingRecord.max_quantity}
-                    className="input-field"
-                    value={editingRecord.delivered_quantity}
-                    onChange={e => setEditingRecord({ ...editingRecord, delivered_quantity: parseInt(e.target.value, 10) || 0 })}
-                  />
-                </div>
-              )}
 
               <div>
                 <label style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>

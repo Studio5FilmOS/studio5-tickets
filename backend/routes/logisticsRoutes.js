@@ -26,7 +26,8 @@ router.get('/item/lookup', authMiddleware, roleMiddleware(['admin', 'organizer',
 router.post('/dispatch', authMiddleware, roleMiddleware(['admin', 'organizer', 'staff']), logisticsController.dispatchItems);
 router.post('/receive', authMiddleware, roleMiddleware(['admin', 'organizer', 'staff']), logisticsController.receiveItem);
 
-// Ruta de Métricas y Campaña Pública (Dashboard / Pantalla en Vivo)
+// Ruta de Métricas, Reporte de Cuadre y Campaña Pública (Dashboard / Pantalla en Vivo)
+router.get('/campaigns/:campaign_id/reconciliation-report', authMiddleware, roleMiddleware(['admin', 'organizer']), logisticsController.getReconciliationReport);
 router.get('/metrics/:campaign_id', logisticsController.getMetrics);
 router.get('/public/campaign/:id', logisticsController.getPublicCampaign);
 

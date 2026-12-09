@@ -62,34 +62,31 @@ const LogisticsStaff = () => {
     nombre: '',
     celular: '',
     cantidad: 1,
-    scatteredMode: false,
-    scatteredInput: ''
+    assignMode: 'sequential', // 'sequential' | 'manual'
+    manualCodes: ['']
   });
+  const manualInputRefs = useRef([]);
 
-  // Helper para parsear códigos dispersos y rangos (ej. "2, 5, 10-12, 18")
-  const parseScatteredCodes = (rawText) => {
-    const tokens = String(rawText || '').split(/[\s,;]+/).map(t => t.trim()).filter(Boolean);
-    const out = [];
-    for (const token of tokens) {
-      const rangeMatch = token.match(/^(\d+)\s*-\s*(\d+)$/);
-      if (rangeMatch) {
-        const start = parseInt(rangeMatch[1], 10);
-        const end = parseInt(rangeMatch[2], 10);
-        if (!isNaN(start) && !isNaN(end) && end >= start && (end - start) <= 200) {
-          for (let n = start; n <= end; n++) {
-            out.push(String(n).padStart(4, '0'));
-          }
-        }
-      } else {
-        const clean = token.replace(/^#/, '');
-        if (clean) out.push(clean.padStart(4, '0'));
+  const updateRegQuantity = (rawNext) => {
+    const qty = Math.max(1, Math.min(200, parseInt(rawNext, 10) || 1));
+    setRegForm(prev => {
+      const nextCodes = Array.from({ length: qty }, (_, idx) => {
+        if (idx < prev.manualCodes.length) return prev.manualCodes[idx];
+        return '';
+      });
+      if (!nextCodes[0] && floatingItem?.item_code) {
+        nextCodes[0] = floatingItem.item_code;
       }
-    }
-    return [...new Set(out)];
+      return {
+        ...prev,
+        cantidad: qty,
+        manualCodes: nextCodes
+      };
+    });
   };
 
-  // Estados para Entrega por Lotes (Si ya está asignado)
-  const [deliverCount, setDeliverCount] = useState(1);
+  // Estados para Entrega por Lotes estilo boletos (Si ya está asignado)
+  const [selectedDeliverCodes, setSelectedDeliverCodes] = useState([]);
 
   // Estados para visualización y búsqueda de registros (Item 4)
   const [showRegistrationsModal, setShowRegistrationsModal] = useState(false);
@@ -112,8 +109,7 @@ const LogisticsStaff = () => {
         nombre: editingRecord.nombre,
         celular: editingRecord.celular,
         notas: editingRecord.notas,
-        status: editingRecord.status,
-        delivered_quantity: editingRecord.delivered_quantity
+        status: editingRecord.status
       });
       if (res.data?.status === 'OK') {
         const updatedItem = res.data.data;
@@ -275,12 +271,15 @@ const LogisticsStaff = () => {
             nombre: '',
             celular: '',
             cantidad: 1,
-            scatteredMode: false,
-            scatteredInput: it.item_code
+            assignMode: 'sequential',
+            manualCodes: [it.item_code]
           });
+          setSelectedDeliverCodes([]);
         } else {
-          const pending = it.pending_quantity || 1;
-          setDeliverCount(pending > 0 ? pending : 1);
+          const pendingList = Array.isArray(it.pending_codes) && it.pending_codes.length > 0
+            ? it.pending_codes
+            : (it.status === 'DISPATCHED' ? [it.item_code] : []);
+          setSelectedDeliverCodes(pendingList);
         }
       }
     } catch (err) {
@@ -472,10 +471,26 @@ const LogisticsStaff = () => {
       return;
     }
 
-    const scatteredCodes = regForm.scatteredMode ? parseScatteredCodes(regForm.scatteredInput) : [];
-    if (regForm.scatteredMode && scatteredCodes.length === 0) {
-      Swal.fire('Códigos Requeridos', 'Ingresa al menos un número de canasta (ej. 2, 5, 10-12).', 'warning');
-      return;
+    const isManualMode = regForm.assignMode === 'manual';
+    let manualNormalized = [];
+    if (isManualMode) {
+      const cleaned = regForm.manualCodes.slice(0, regForm.cantidad).map(c => String(c || '').trim().replace(/^#/, ''));
+      const emptyIndex = cleaned.findIndex(c => !c);
+      if (emptyIndex !== -1) {
+        Swal.fire('Casilleros Incompletos', `Falta ingresar el código en el casillero #${emptyIndex + 1}.`, 'warning');
+        return;
+      }
+      manualNormalized = cleaned.map(c => c.padStart(4, '0'));
+      const seen = new Set();
+      const duplicates = [];
+      for (const code of manualNormalized) {
+        if (seen.has(code) && !duplicates.includes(code)) duplicates.push(code);
+        seen.add(code);
+      }
+      if (duplicates.length > 0) {
+        Swal.fire('Códigos Duplicados', `No puedes repetir códigos en el lote (${duplicates.map(c => `#${c}`).join(', ')}).`, 'warning');
+        return;
+      }
     }
 
     setIsSubmitting(true);
@@ -488,8 +503,8 @@ const LogisticsStaff = () => {
         },
         immediate_delivery: false
       };
-      if (regForm.scatteredMode) {
-        payload.item_codes = scatteredCodes;
+      if (isManualMode) {
+        payload.item_codes = manualNormalized;
       } else {
         payload.start_code = floatingItem.item_code;
         payload.quantity = regForm.cantidad;
@@ -519,14 +534,15 @@ const LogisticsStaff = () => {
 
   // 6. Acción: Confirmar Entrega de Canastas
   const handleConfirmDelivery = async () => {
-    if (!floatingItem) return;
+    if (!floatingItem || selectedDeliverCodes.length === 0) return;
 
     setIsSubmitting(true);
     try {
       const res = await api.post('/logistics/receive', {
         campaign_id: selectedCampaignId,
         item_code: floatingItem.item_code,
-        quantity_to_deliver: deliverCount
+        item_codes: selectedDeliverCodes,
+        quantity_to_deliver: selectedDeliverCodes.length
       });
 
       if (res.data?.status === 'OK') {
@@ -919,77 +935,147 @@ const LogisticsStaff = () => {
                   </div>
                 </div>
 
-                {/* Selector de Modo: Consecutivo vs Números Dispersos */}
+                {/* Selector de Cantidad y Modo: Secuencial vs Manual */}
                 <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                    <label style={{ fontSize: '0.78rem', color: '#cbd5e1', fontWeight: 700 }}>
-                      Canastas / Códigos a Asignar:
-                    </label>
+                  <label style={{ fontSize: '0.78rem', color: '#cbd5e1', fontWeight: 700, display: 'block', marginBottom: '6px' }}>
+                    Cantidad de Canastas:
+                  </label>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
                     <button
                       type="button"
-                      onClick={() => setRegForm(p => ({ ...p, scatteredMode: !p.scatteredMode }))}
-                      style={{
-                        background: regForm.scatteredMode ? 'rgba(222,184,65,0.18)' : 'rgba(255,255,255,0.08)',
-                        border: `1px solid ${regForm.scatteredMode ? '#DEB841' : 'rgba(255,255,255,0.15)'}`,
-                        color: regForm.scatteredMode ? '#DEB841' : '#cbd5e1',
-                        padding: '3px 9px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer'
-                      }}
+                      onClick={() => updateRegQuantity(regForm.cantidad - 1)}
+                      style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
                     >
-                      {regForm.scatteredMode ? '🔀 Modo Disperso Activo' : '🔀 Usar números saltados'}
+                      <Minus size={18} />
+                    </button>
+                    <input
+                      type="number"
+                      min="1"
+                      max="200"
+                      value={regForm.cantidad}
+                      onChange={e => updateRegQuantity(e.target.value)}
+                      style={{
+                        flex: 1, textAlign: 'center', background: 'rgba(255,255,255,0.04)',
+                        border: '1px solid rgba(255,255,255,0.1)', padding: '9px', borderRadius: '10px',
+                        fontSize: '1.2rem', fontWeight: 900, color: '#DEB841', marginBottom: 0
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => updateRegQuantity(regForm.cantidad + 1)}
+                      style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                    >
+                      <Plus size={18} />
                     </button>
                   </div>
 
-                  {!regForm.scatteredMode ? (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                      <button 
-                        type="button" 
-                        onClick={() => setRegForm(p => ({ ...p, cantidad: Math.max(1, p.cantidad - 1) }))}
-                        style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                      >
-                        <Minus size={18} />
-                      </button>
-                      <div style={{ flex: 1, textAlign: 'center', background: 'rgba(255,255,255,0.04)', padding: '10px', borderRadius: '10px', fontSize: '1.25rem', fontWeight: 900, color: '#DEB841' }}>
-                        {regForm.cantidad} {regForm.cantidad === 1 ? 'canasta' : 'canastas'}
-                      </div>
-                      <button 
-                        type="button" 
-                        onClick={() => setRegForm(p => ({ ...p, cantidad: p.cantidad + 1 }))}
-                        style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                      >
-                        <Plus size={18} />
-                      </button>
+                  {/* Toggle compacto: Secuencial | Manual */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', background: 'rgba(255,255,255,0.04)', padding: '4px', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.08)', marginBottom: '10px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setRegForm(p => ({ ...p, assignMode: 'sequential' }))}
+                      style={{
+                        padding: '7px 10px', borderRadius: '8px', border: 'none', cursor: 'pointer',
+                        fontSize: '0.8rem', fontWeight: 800, transition: 'all 0.15s',
+                        background: regForm.assignMode === 'sequential' ? 'var(--accent)' : 'transparent',
+                        color: regForm.assignMode === 'sequential' ? '#000' : '#cbd5e1'
+                      }}
+                    >
+                      Secuencial
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRegForm(p => ({
+                        ...p,
+                        assignMode: 'manual',
+                        manualCodes: Array.from({ length: p.cantidad }, (_, idx) => p.manualCodes[idx] || (idx === 0 ? floatingItem.item_code : ''))
+                      }))}
+                      style={{
+                        padding: '7px 10px', borderRadius: '8px', border: 'none', cursor: 'pointer',
+                        fontSize: '0.8rem', fontWeight: 800, transition: 'all 0.15s',
+                        background: regForm.assignMode === 'manual' ? 'var(--accent)' : 'transparent',
+                        color: regForm.assignMode === 'manual' ? '#000' : '#cbd5e1'
+                      }}
+                    >
+                      Manual
+                    </button>
+                  </div>
+
+                  {regForm.assignMode === 'sequential' ? (
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', background: 'rgba(255,255,255,0.03)', padding: '8px 10px', borderRadius: '8px' }}>
+                      Se asignarán <b>{regForm.cantidad}</b> código(s) consecutivo(s) disponibles desde <b>#{floatingItem.item_code}</b>.
                     </div>
                   ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                      <input
-                        type="text"
-                        className="input-field"
-                        value={regForm.scatteredInput}
-                        onChange={e => setRegForm(p => ({ ...p, scatteredInput: e.target.value }))}
-                        placeholder="Ej. 2, 5, 10-12, 18"
-                      />
-                      <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
-                        Separa números con coma o espacio (también puedes usar rangos como <code>10-12</code>).
-                      </div>
-                      {(() => {
-                        const parsed = parseScatteredCodes(regForm.scatteredInput);
-                        return parsed.length > 0 ? (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', alignItems: 'center' }}>
-                            <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#DEB841', marginRight: '4px' }}>
-                              Total: {parsed.length}
-                            </span>
-                            {parsed.slice(0, 12).map(code => (
-                              <span key={code} style={{ padding: '2px 7px', borderRadius: '6px', background: 'rgba(222,184,65,0.15)', color: '#DEB841', fontSize: '0.72rem', fontWeight: 700 }}>
-                                #{code}
-                              </span>
-                            ))}
-                            {parsed.length > 12 && (
-                              <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>+{parsed.length - 12} más</span>
-                            )}
+                    (() => {
+                      const normCodes = regForm.manualCodes.slice(0, regForm.cantidad).map(c => {
+                        const clean = String(c || '').trim().replace(/^#/, '');
+                        return clean ? clean.padStart(4, '0') : '';
+                      });
+                      const counts = normCodes.reduce((acc, code) => {
+                        if (code) acc[code] = (acc[code] || 0) + 1;
+                        return acc;
+                      }, {});
+                      const dupList = Object.keys(counts).filter(k => counts[k] > 1);
+
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                          <div style={{
+                            display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px',
+                            maxHeight: '220px', overflowY: 'auto', paddingRight: '2px'
+                          }}>
+                            {Array.from({ length: regForm.cantidad }, (_, idx) => {
+                              const rawVal = regForm.manualCodes[idx] ?? '';
+                              const normVal = normCodes[idx];
+                              const isDup = Boolean(normVal && counts[normVal] > 1);
+
+                              return (
+                                <div key={idx} style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                                  <span style={{
+                                    position: 'absolute', left: '10px', fontSize: '0.72rem', fontWeight: 800,
+                                    color: isDup ? '#f87171' : 'var(--accent)', pointerEvents: 'none'
+                                  }}>
+                                    #{idx + 1}
+                                  </span>
+                                  <input
+                                    ref={el => { manualInputRefs.current[idx] = el; }}
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={rawVal}
+                                    onChange={e => {
+                                      const val = e.target.value.replace(/[^0-9]/g, '');
+                                      setRegForm(prev => {
+                                        const next = [...prev.manualCodes];
+                                        next[idx] = val;
+                                        return { ...prev, manualCodes: next };
+                                      });
+                                    }}
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter' && idx < regForm.cantidad - 1) {
+                                        e.preventDefault();
+                                        manualInputRefs.current[idx + 1]?.focus();
+                                      }
+                                    }}
+                                    placeholder="Ej. 0205"
+                                    style={{
+                                      width: '100%', padding: '9px 10px 9px 36px', borderRadius: '9px',
+                                      background: 'rgba(255,255,255,0.05)',
+                                      border: `1px solid ${isDup ? '#ef4444' : 'rgba(255,255,255,0.12)'}`,
+                                      color: '#fff', fontWeight: 800, fontSize: '0.88rem', marginBottom: 0
+                                    }}
+                                  />
+                                </div>
+                              );
+                            })}
                           </div>
-                        ) : null;
-                      })()}
-                    </div>
+                          {dupList.length > 0 && (
+                            <div style={{ fontSize: '0.74rem', color: '#f87171', fontWeight: 700 }}>
+                              Códigos duplicados: {dupList.map(c => `#${c}`).join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
                   )}
                 </div>
 
@@ -1007,6 +1093,20 @@ const LogisticsStaff = () => {
             {/* CASO B: CÓDIGO ASIGNADO (DISPATCHED O EN PROGRESO) */}
             {floatingItem.status === 'DISPATCHED' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                {floatingItem.item_status === 'RECEIVED' && floatingItem.pending_quantity > 0 && (
+                  <div style={{
+                    background: 'rgba(245,158,11,0.12)',
+                    border: '1px solid rgba(245,158,11,0.35)',
+                    borderRadius: '12px',
+                    padding: '10px 12px',
+                    fontSize: '0.78rem',
+                    color: '#fde68a',
+                    lineHeight: 1.4
+                  }}>
+                    El sticker <b>#{floatingItem.item_code}</b> ya fue entregado anteriormente, pero este lote aún tiene <b>{floatingItem.pending_quantity}</b> canasta(s) pendiente(s) ({(floatingItem.pending_codes || []).map(c => `#${c}`).join(', ')}). Puedes entregar las restantes aquí.
+                  </div>
+                )}
+
                 <div style={{ background: 'rgba(255,255,255,0.04)', borderRadius: '14px', padding: '16px', border: '1px solid rgba(255,255,255,0.08)' }}>
                   <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700 }}>Beneficiario Registrado</span>
                   <div style={{ fontSize: '1.25rem', fontWeight: 800, color: '#fff', marginTop: '2px' }}>
@@ -1035,52 +1135,149 @@ const LogisticsStaff = () => {
                   </div>
                 </div>
 
-                {/* Selector de cantidad a entregar ahora */}
-                {floatingItem.pending_quantity > 0 ? (
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <label style={{ fontSize: '0.8rem', color: '#cbd5e1', fontWeight: 700 }}>
-                        Cantidad a Entregar en este Escaneo:
-                      </label>
-                      <button 
-                        type="button" 
-                        onClick={() => setDeliverCount(floatingItem.pending_quantity)}
-                        style={{ background: 'none', border: 'none', color: 'var(--accent)', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}
-                      >
-                        Entregar Todas ({floatingItem.pending_quantity})
-                      </button>
-                    </div>
+                {/* Selector de canastas estilo entradas de cine (marca las entregadas y permite elegir pendientes) */}
+                {floatingItem.pending_quantity > 0 ? (() => {
+                  const batchItems = Array.isArray(floatingItem.batch_items) && floatingItem.batch_items.length > 0
+                    ? floatingItem.batch_items
+                    : [{ item_code: floatingItem.item_code, status: 'DISPATCHED' }];
+                  const pendingCodes = batchItems.filter(b => b.status === 'DISPATCHED').map(b => b.item_code);
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                      <button 
-                        type="button" 
-                        onClick={() => setDeliverCount(p => Math.max(1, p - 1))}
-                        style={{ width: '46px', height: '46px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                      >
-                        <Minus size={20} />
-                      </button>
-                      <div style={{ flex: 1, textAlign: 'center', background: 'rgba(255,255,255,0.04)', padding: '10px', borderRadius: '10px', fontSize: '1.35rem', fontWeight: 900, color: '#10b981' }}>
-                        {deliverCount} {deliverCount === 1 ? 'canasta' : 'canastas'}
+                  const toggleDeliverCode = (code) => {
+                    setSelectedDeliverCodes(prev => (
+                      prev.includes(code) ? prev.filter(c => c !== code) : [...prev, code]
+                    ));
+                  };
+
+                  return (
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px', flexWrap: 'wrap' }}>
+                        <label style={{ fontSize: '0.8rem', color: '#cbd5e1', fontWeight: 700 }}>
+                          Selecciona las canastas a entregar:
+                        </label>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedDeliverCodes(pendingCodes)}
+                            style={{ background: 'none', border: 'none', color: 'var(--accent)', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
+                          >
+                            Todas ({pendingCodes.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedDeliverCodes([])}
+                            style={{ background: 'none', border: 'none', color: '#94a3b8', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
+                          >
+                            Ninguna
+                          </button>
+                        </div>
                       </div>
-                      <button 
-                        type="button" 
-                        onClick={() => setDeliverCount(p => Math.min(floatingItem.pending_quantity, p + 1))}
-                        style={{ width: '46px', height: '46px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+
+                      {/* Contador rápido sincronizado con los casilleros */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDeliverCodes(prev => prev.slice(0, Math.max(0, prev.length - 1)))}
+                          style={{ width: '40px', height: '40px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Minus size={18} />
+                        </button>
+                        <div style={{ flex: 1, textAlign: 'center', background: 'rgba(255,255,255,0.04)', padding: '8px', borderRadius: '10px', fontSize: '1.1rem', fontWeight: 900, color: '#10b981' }}>
+                          {selectedDeliverCodes.length} de {pendingCodes.length} pendientes
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDeliverCodes(prev => {
+                            const nextCode = pendingCodes.find(c => !prev.includes(c));
+                            return nextCode ? [...prev, nextCode] : prev;
+                          })}
+                          style={{ width: '40px', height: '40px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Plus size={18} />
+                        </button>
+                      </div>
+
+                      {/* Lista de códigos del lote */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '230px', overflowY: 'auto', paddingRight: '2px' }}>
+                        {batchItems.map(bItem => {
+                          const isDelivered = bItem.status === 'RECEIVED';
+                          const isSelected = !isDelivered && selectedDeliverCodes.includes(bItem.item_code);
+
+                          return (
+                            <div
+                              key={bItem.item_code}
+                              onClick={() => !isDelivered && toggleDeliverCode(bItem.item_code)}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                padding: '11px 14px',
+                                borderRadius: '12px',
+                                cursor: isDelivered ? 'default' : 'pointer',
+                                opacity: isDelivered ? 0.55 : 1,
+                                transition: 'all 0.15s ease',
+                                background: isDelivered
+                                  ? 'rgba(239,68,68,0.06)'
+                                  : isSelected
+                                    ? 'rgba(16,185,129,0.12)'
+                                    : 'rgba(255,255,255,0.03)',
+                                border: `1px solid ${isDelivered
+                                  ? 'rgba(239,68,68,0.18)'
+                                  : isSelected
+                                    ? 'rgba(16,185,129,0.4)'
+                                    : 'rgba(255,255,255,0.08)'}`
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                <span style={{
+                                  fontWeight: 900, fontSize: '0.92rem',
+                                  color: isDelivered ? '#94a3b8' : isSelected ? '#34d399' : '#fff'
+                                }}>
+                                  #{bItem.item_code}
+                                </span>
+                                <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                                  Canasta
+                                </span>
+                              </div>
+
+                              {isDelivered ? (
+                                <span style={{
+                                  fontSize: '0.7rem', color: '#f87171', fontWeight: 800,
+                                  background: 'rgba(239,68,68,0.12)', padding: '3px 8px', borderRadius: '6px'
+                                }}>
+                                  ENTREGADA
+                                </span>
+                              ) : (
+                                <div style={{
+                                  width: '22px', height: '22px', borderRadius: '6px',
+                                  border: `2px solid ${isSelected ? '#10b981' : '#52525b'}`,
+                                  background: isSelected ? '#10b981' : 'transparent',
+                                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                                  transition: 'all 0.15s'
+                                }}>
+                                  {isSelected && <Check size={13} color="#000" strokeWidth={3} />}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <button
+                        onClick={handleConfirmDelivery}
+                        className="btn-primary"
+                        disabled={isSubmitting || selectedDeliverCodes.length === 0}
+                        style={{
+                          width: '100%', padding: '14px', borderRadius: '12px', fontWeight: 800, fontSize: '0.95rem',
+                          marginTop: '14px',
+                          background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                          opacity: (isSubmitting || selectedDeliverCodes.length === 0) ? 0.55 : 1
+                        }}
                       >
-                        <Plus size={20} />
+                        {isSubmitting ? 'Procesando...' : `✅ Confirmar Entrega (${selectedDeliverCodes.length})`}
                       </button>
                     </div>
-
-                    <button 
-                      onClick={handleConfirmDelivery}
-                      className="btn-primary"
-                      disabled={isSubmitting}
-                      style={{ width: '100%', padding: '14px', borderRadius: '12px', fontWeight: 800, fontSize: '0.95rem', marginTop: '16px', background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)' }}
-                    >
-                      {isSubmitting ? 'Procesando...' : `✅ Confirmar Entrega de ${deliverCount} Canasta(s)`}
-                    </button>
-                  </div>
-                ) : (
+                  );
+                })() : (
                   <div style={{ textAlign: 'center', padding: '12px', color: '#10b981', fontWeight: 700 }}>
                     ¡Todas las canastas de este código ya fueron entregadas!
                   </div>
@@ -1342,8 +1539,10 @@ const LogisticsStaff = () => {
                 </div>
               ) : (
                 staffRecords.map(item => {
-                  const assigned = item.assigned_data?.cantidad ? parseInt(item.assigned_data.cantidad, 10) : (item.status === 'AVAILABLE' ? 0 : 1);
-                  const delivered = parseInt(item.delivered_quantity || (item.status === 'RECEIVED' ? assigned : 0), 10);
+                  const unitAssigned = item.unit_assigned !== undefined ? item.unit_assigned : (item.status === 'AVAILABLE' ? 0 : 1);
+                  const unitDelivered = item.unit_delivered !== undefined ? item.unit_delivered : (item.status === 'RECEIVED' ? 1 : 0);
+                  const batchTotal = item.batch_total !== undefined ? item.batch_total : unitAssigned;
+                  const batchDelivered = item.batch_delivered !== undefined ? item.batch_delivered : unitDelivered;
                   const isDone = item.status === 'RECEIVED';
                   const isDisp = item.status === 'DISPATCHED';
 
@@ -1386,16 +1585,22 @@ const LogisticsStaff = () => {
                       </div>
 
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <div style={{ textAlign: 'right', minWidth: '60px' }}>
+                        <div style={{ textAlign: 'right', minWidth: '68px' }}>
                           <div style={{
                             fontSize: '0.88rem', fontWeight: 900,
                             color: isDone ? '#10b981' : isDisp ? 'var(--accent)' : '#94a3b8'
                           }}>
-                            {delivered} / {assigned}
+                            {unitDelivered} / {unitAssigned}
                           </div>
-                          <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>
-                            artículos
-                          </div>
+                          {batchTotal > 1 ? (
+                            <div style={{ fontSize: '0.65rem', color: 'var(--accent)', fontWeight: 700 }}>
+                              Lote: {batchDelivered}/{batchTotal}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>
+                              unidad
+                            </div>
+                          )}
                         </div>
 
                         {canManageRecords && (
@@ -1408,9 +1613,7 @@ const LogisticsStaff = () => {
                                 nombre: item.assigned_data?.nombre || '',
                                 celular: item.assigned_data?.celular || '',
                                 notas: item.assigned_data?.notas || '',
-                                status: item.status,
-                                delivered_quantity: delivered,
-                                max_quantity: Math.max(1, assigned)
+                                status: item.status
                               })}
                               title="Editar registro"
                               style={{
@@ -1545,23 +1748,10 @@ const LogisticsStaff = () => {
                   <option value="DISPATCHED">Asignado / En Proceso</option>
                   <option value="RECEIVED">Entregado</option>
                 </select>
+                <span style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                  Cada código representa 1 unidad física: Disponible (0), Asignado (pendiente) o Entregado (1).
+                </span>
               </div>
-
-              {editingRecord.status !== 'AVAILABLE' && (
-                <div>
-                  <label style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
-                    Unidades Entregadas (máx. {editingRecord.max_quantity}):
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    max={editingRecord.max_quantity}
-                    className="input-field"
-                    value={editingRecord.delivered_quantity}
-                    onChange={e => setEditingRecord({ ...editingRecord, delivered_quantity: parseInt(e.target.value, 10) || 0 })}
-                  />
-                </div>
-              )}
 
               <div>
                 <label style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
