@@ -164,7 +164,7 @@ const Cartelera = () => {
                   padding: '4px 10px', borderRadius: '8px', fontSize: '0.7rem', fontWeight: '800',
                   backdropFilter: 'blur(8px)'
                 }}>
-                  <Flame size={11} /> {evt.promo_type}
+                  <Flame size={11} /> {evt.promo_type === '2xNinos' ? `2 Niños x $${parseFloat(evt.price_promo || 10).toFixed(0)}` : evt.promo_type}
                 </div>
               )}
             </div>

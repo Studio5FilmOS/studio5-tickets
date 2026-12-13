@@ -109,6 +109,18 @@ const runMigrations = async () => {
   } catch (err) {
     console.error('Migration promotions error:', err.message);
   }
+
+  try {
+    await query(`CREATE TABLE IF NOT EXISTS app_migrations (key VARCHAR(120) PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT NOW());`);
+    const migCheck = await query(`SELECT 1 FROM app_migrations WHERE key = 'otra_vez_navidad_2xninos_10'`);
+    if (migCheck.rows.length === 0) {
+      await query(`UPDATE events SET promo_type = '2xNinos', price_promo = 10.00, updated_at = NOW() WHERE id = '8acee737-55ad-4fa6-808e-62bf50734583'`);
+      await query(`INSERT INTO app_migrations (key) VALUES ('otra_vez_navidad_2xninos_10') ON CONFLICT DO NOTHING`);
+      console.log('Migration: Promo 2xNinos ($10) activada una sola vez para Otra vez Navidad');
+    }
+  } catch (err) {
+    console.log('Migration promo 2xNinos notice:', err.message);
+  }
 };
 
 // Configuración de CORS — permite el mismo dominio y orígenes configurados

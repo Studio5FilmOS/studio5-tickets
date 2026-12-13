@@ -1169,7 +1169,7 @@ const AdminDashboard = () => {
       has_assigned_seats: hasAssignedSeats,
       seating_layout: layoutArray,
       promo_type: promoType,
-      price_promo: promoType === 'Preventa' ? pricePromo : 0.00,
+      price_promo: (promoType === 'Preventa' || promoType === '2xNinos') ? pricePromo : 0.00,
       promo_deadline: promoType !== 'Ninguna' && promoDeadline ? new Date(promoDeadline).toISOString() : null,
       status,
       require_billing: requireBilling,
@@ -2634,13 +2634,14 @@ const AdminDashboard = () => {
               <option value="Ninguna">Ninguna</option>
               <option value="Preventa">Preventa Especial</option>
               <option value="2x1">2x1 Adultos</option>
+              <option value="2xNinos">Promo 2 Niños por $X</option>
             </select>
 
             {promoType !== 'Ninguna' && (
               <div className="fade-in" style={{ background: 'rgba(222,184,65,0.03)', border: '1px solid var(--accent-glow)', padding: '15px', borderRadius: '12px', marginBottom: '15px' }}>
-                {promoType === 'Preventa' && (
+                {(promoType === 'Preventa' || promoType === '2xNinos') && (
                   <>
-                    <label>Precio Promocional ($)</label>
+                    <label>{promoType === '2xNinos' ? 'Precio del Combo 2 Niños ($)' : 'Precio Promocional ($)'}</label>
                     <input type="number" step="0.01" value={pricePromo} onChange={(e) => setPricePromo(parseFloat(e.target.value) || 0)} />
                   </>
                 )}

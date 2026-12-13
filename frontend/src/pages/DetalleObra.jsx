@@ -413,8 +413,11 @@ const DetalleObra = () => {
         total = totalQty * priceAd;
       }
     } else {
+      const promoChildPrice = parseFloat(event.price_promo) || 0;
       if (promoActiva && event.promo_type === '2x1') {
         total = ((Math.floor(numAdultos / 2) * parseFloat(event.price_adult)) + ((numAdultos % 2) * parseFloat(event.price_adult))) + (numNinos * priceNi);
+      } else if (promoActiva && event.promo_type === '2xNinos' && promoChildPrice > 0) {
+        total = (numAdultos * priceAd) + ((Math.floor(numNinos / 2) * promoChildPrice) + ((numNinos % 2) * priceNi));
       } else {
         total = (numAdultos * priceAd) + (numNinos * priceNi);
       }
@@ -905,7 +908,11 @@ const DetalleObra = () => {
           {promoActiva && (
             <div style={{ background: 'rgba(241,165,28,0.1)', border: '1px solid var(--accent-glow)', padding: '10px 15px', borderRadius: '12px', marginBottom: '20px', fontSize: '0.85rem' }}>
               <span style={{ fontWeight: 'bold', color: 'var(--accent)' }}>🔥 PROMOCIÓN ACTIVA: </span>
-              {event.promo_type === '2x1' ? '2x1 en entradas de adultos' : `Preventa especial por $${event.price_promo}`}
+              {event.promo_type === '2x1'
+                ? '2x1 en entradas de adultos'
+                : event.promo_type === '2xNinos'
+                  ? `2 Niños por $${parseFloat(event.price_promo || 0).toFixed(2)}`
+                  : `Preventa especial por $${event.price_promo}`}
               {event.promo_deadline && ` hasta el ${new Date(event.promo_deadline).toLocaleDateString('es-EC')}`}
             </div>
           )}

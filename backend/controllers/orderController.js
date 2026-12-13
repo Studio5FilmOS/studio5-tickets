@@ -12,6 +12,9 @@ const PLATFORM_FEE_PER_TICKET = parseFloat(process.env.PLATFORM_FEE_PER_TICKET |
 // Helper para guardar el comprobante de transferencia desde Base64
 const saveReceiptFile = (base64Data) => {
   if (!base64Data) return null;
+  if (typeof base64Data === 'string' && /^https?:\/\//i.test(base64Data.trim())) {
+    return base64Data.trim();
+  }
   if (!base64Data.startsWith('data:')) return null;
 
   try {
@@ -224,9 +227,13 @@ exports.createOrder = async (req, res) => {
     } else {
       const priceAd = promoActiva && event.promo_type === 'Preventa' ? event.price_promo : event.price_adult;
       const priceNi = event.price_child;
+      const promoChildPrice = parseFloat(event.price_promo) || 0;
 
       if (promoActiva && event.promo_type === '2x1') {
         precioNeto = ((Math.floor(cAd / 2) * event.price_adult) + ((cAd % 2) * event.price_adult)) + (cNi * priceNi);
+      } else if (promoActiva && event.promo_type === '2xNinos' && promoChildPrice > 0) {
+        const childNet = (Math.floor(cNi / 2) * promoChildPrice) + ((cNi % 2) * parseFloat(priceNi));
+        precioNeto = (cAd * parseFloat(priceAd)) + childNet;
       } else {
         precioNeto = (cAd * priceAd) + (cNi * priceNi);
       }
@@ -371,18 +378,20 @@ exports.createOrder = async (req, res) => {
     const hostUrl = process.env.FRONTEND_URL || 'https://studio5tickets.com';
     const ticketUrl = `${hostUrl}/boleto/${createdTickets[0]?.ticket_code || newOrder.order_num}`;
 
-    if (paymentStatus === 'Pendiente' && email && email.includes('@')) {
-      sendPendingTransferEmail({
-        email,
-        customerName: nombre,
-        orderNum: newOrder.order_num,
-        eventTitle: event.title,
-        eventVenue: event.venue,
-        scheduleTime: schedule.schedule_time,
-        ticketCount: totalQty,
-        ticketDesglose: desglose,
-        amountTotal: finalAmount
-      }).catch(err => console.error('Error al enviar email de transferencia pendiente:', err));
+    if (paymentStatus === 'Pendiente') {
+      if (email && email.includes('@')) {
+        sendPendingTransferEmail({
+          email,
+          customerName: nombre,
+          orderNum: newOrder.order_num,
+          eventTitle: event.title,
+          eventVenue: event.venue,
+          scheduleTime: schedule.schedule_time,
+          ticketCount: totalQty,
+          ticketDesglose: desglose,
+          amountTotal: finalAmount
+        }).catch(err => console.error('Error al enviar email de transferencia pendiente:', err));
+      }
 
       sendPushToAdmins(
         '🧾 Comprobante por revisar',
@@ -1077,6 +1086,46 @@ exports.uploadReceipt = async (req, res) => {
     res.status(500).json({
       status: 'ERROR',
       message: 'Error al subir el comprobante',
+      error: err.message
+    });
+  }
+};
+
+// Aprobación protegida de orden desde KAI tras verificación humana
+exports.kaiApproveOrder = async (req, res) => {
+  const expectedSecret = process.env.KAI_TICKET_SECRET;
+  if (!expectedSecret) {
+    return res.status(503).json({
+      status: 'ERROR',
+      message: 'KAI_TICKET_SECRET no está configurado en el servidor.'
+    });
+  }
+  if (req.headers['x-kai-secret'] !== expectedSecret) {
+    return res.status(401).json({ status: 'ERROR', message: 'No autorizado.' });
+  }
+
+  const { order_num, id } = req.body || {};
+  if (!order_num && !id) {
+    return res.status(400).json({ status: 'ERROR', message: 'Se requiere order_num o id de orden.' });
+  }
+
+  try {
+    const cleanNum = order_num ? String(order_num).replace(/^#/, '').trim() : null;
+    const foundRes = id
+      ? await query('SELECT id FROM orders WHERE id = $1 LIMIT 1', [id])
+      : await query('SELECT id FROM orders WHERE UPPER(order_num) = UPPER($1) LIMIT 1', [cleanNum]);
+
+    if (foundRes.rows.length === 0) {
+      return res.status(404).json({ status: 'ERROR', message: 'Orden no encontrada.' });
+    }
+
+    req.params = { ...(req.params || {}), id: foundRes.rows[0].id };
+    req.body = { ...(req.body || {}), payment_status: 'Pagado' };
+    return exports.updateOrderStatus(req, res);
+  } catch (err) {
+    return res.status(500).json({
+      status: 'ERROR',
+      message: 'Error al aprobar la orden desde KAI',
       error: err.message
     });
   }

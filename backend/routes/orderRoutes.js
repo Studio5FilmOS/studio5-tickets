@@ -8,6 +8,9 @@ const roleMiddleware = require('../middleware/roleMiddleware');
 // Crear Orden (Público - Comprador o POS Admin/Staff)
 router.post('/', optionalAuthMiddleware, orderController.createOrder);
 
+// Aprobación protegida desde KAI tras verificación humana
+router.post('/kai-approve', orderController.kaiApproveOrder);
+
 // Obtener detalle de orden por ID UUID (Admin/Staff)
 router.get('/:id', optionalAuthMiddleware, orderController.getOrderById);
 
