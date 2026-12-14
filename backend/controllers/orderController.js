@@ -899,28 +899,25 @@ exports.updateOrderStatus = async (req, res) => {
         const seatLabels = tickets.map(t => t.seat_label).filter(Boolean);
         if (seatLabels.length > 0) desglose += ` [Asientos: ${seatLabels.join(', ')}]`;
 
-        // 1. Generar imágenes gráficas reales de cada boleto
-        const ticketImages = [];
-        for (const t of tickets) {
-          try {
-            const img = await generateTicketImage({
-              ticket_code: t.ticket_code,
-              customer_name: order.customer_name,
-              event_title: event.title,
-              event_venue: event.venue,
-              schedule_time: schedule.schedule_time,
-              ticket_type: t.ticket_type,
-              seat_label: t.seat_label,
-              banner_url: event.banner_url,
-              operation_type: order.operation_type || 'Venta'
-            });
-            ticketImages.push(img);
-          } catch (imgErr) {
-            console.error('Error generando imagen de boleto en updateOrder:', imgErr.message);
-          }
+        // 1. Generar UN SOLO boleto gráfico oficial consolidado con QR único que valida todas las entradas de la orden
+        let ticketImage = null;
+        try {
+          ticketImage = await generateTicketImage({
+            ticket_code: order.order_num,
+            customer_name: order.customer_name,
+            event_title: event.title,
+            event_venue: event.venue,
+            schedule_time: schedule.schedule_time,
+            ticket_type: order.localidad_breakdown?.nombre || 'General',
+            ticket_desglose: desglose,
+            banner_url: event.banner_url,
+            operation_type: order.operation_type || 'Venta'
+          });
+        } catch (imgErr) {
+          console.error('Error generando imagen de boleto en updateOrder:', imgErr.message);
         }
 
-        // 2. Envío por correo con imágenes adjuntas y embebidas
+        // 2. Envío por correo: UN SOLO boleto oficial consolidado adjunto y embebido
         if (order.customer_email) {
           sendTicketEmail({
             email: order.customer_email,
@@ -932,14 +929,14 @@ exports.updateOrderStatus = async (req, res) => {
             ticketCount: totalQty,
             ticketDesglose: desglose,
             tickets: tickets,
-            ticketImages
+            ticketImages: ticketImage ? [ticketImage] : []
           }).catch(err => console.error('Error al enviar email al actualizar orden:', err));
         }
 
-        // 3. Envío por WhatsApp con imagen nativa del boleto
+        // 3. Envío por WhatsApp: UN SOLO boleto gráfico consolidado con el QR único de la orden
         if (order.customer_whatsapp) {
           const hostUrl = process.env.FRONTEND_URL || 'https://ticket.studio5film.com';
-          const primaryImage = ticketImages[0]?.publicUrl || `${hostUrl}/boleto/${tickets[0]?.ticket_code || order.order_num}`;
+          const primaryImage = ticketImage?.publicUrl || `${hostUrl}/boleto/${order.order_num}`;
           sendWhatsAppTicketWebhook({
             numero_whatsapp_cliente: order.customer_whatsapp,
             nombre_cliente: order.customer_name,
@@ -949,27 +946,8 @@ exports.updateOrderStatus = async (req, res) => {
             ticket_image_url: primaryImage,
             orden_numero: order.order_num,
             total: order.amount_total,
-            localidad: order.localidad_breakdown?.nombre || (ticketImages[0]?.ticket_code ? `Boleto ${ticketImages[0].ticket_code}` : 'General')
+            localidad: desglose || order.localidad_breakdown?.nombre || 'General'
           }).catch(err => console.error('Error al enviar WhatsApp Webhook:', err));
-
-          if (ticketImages.length > 1) {
-            for (let i = 1; i < ticketImages.length; i++) {
-              const extraImg = ticketImages[i];
-              setTimeout(() => {
-                sendWhatsAppTicketWebhook({
-                  numero_whatsapp_cliente: order.customer_whatsapp,
-                  nombre_cliente: order.customer_name,
-                  email_cliente: order.customer_email || '',
-                  nombre_evento: event.title,
-                  lugar_evento: event.venue,
-                  ticket_image_url: extraImg.publicUrl,
-                  orden_numero: order.order_num,
-                  total: order.amount_total,
-                  localidad: `Boleto ${extraImg.ticket_code}`
-                }).catch(() => {});
-              }, i * 2000);
-            }
-          }
         } else {
           captureMarketingContact({
             full_name: order.customer_name,
@@ -1093,14 +1071,15 @@ exports.uploadReceipt = async (req, res) => {
 
 // Aprobación protegida de orden desde KAI tras verificación humana
 exports.kaiApproveOrder = async (req, res) => {
-  const expectedSecret = process.env.KAI_TICKET_SECRET;
+  const expectedSecret = String(process.env.KAI_TICKET_SECRET || process.env.KAI_BROADCAST_KEY || '').trim();
   if (!expectedSecret) {
     return res.status(503).json({
       status: 'ERROR',
-      message: 'KAI_TICKET_SECRET no está configurado en el servidor.'
+      message: 'KAI_TICKET_SECRET o KAI_BROADCAST_KEY no está configurado en el servidor.'
     });
   }
-  if (req.headers['x-kai-secret'] !== expectedSecret) {
+  const provided = String(req.headers['x-kai-secret'] || req.headers['x-kai-broadcast-key'] || '').trim();
+  if (provided !== expectedSecret) {
     return res.status(401).json({ status: 'ERROR', message: 'No autorizado.' });
   }
 
