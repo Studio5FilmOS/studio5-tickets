@@ -1083,22 +1083,59 @@ exports.kaiApproveOrder = async (req, res) => {
     return res.status(401).json({ status: 'ERROR', message: 'No autorizado.' });
   }
 
-  const { order_num, id } = req.body || {};
-  if (!order_num && !id) {
-    return res.status(400).json({ status: 'ERROR', message: 'Se requiere order_num o id de orden.' });
+  const { order_num, id, whatsapp, customer_name } = req.body || {};
+  const cleanNum = order_num ? String(order_num).replace(/^#/, '').trim() : '';
+  const cleanPhone = whatsapp ? String(whatsapp).replace(/\D/g, '') : '';
+  const cleanName = customer_name ? String(customer_name).trim() : '';
+
+  if (!id && !cleanNum && cleanPhone.length < 8 && !cleanName) {
+    return res.status(400).json({
+      status: 'ERROR',
+      message: 'Se requiere id, order_num, whatsapp o customer_name para ubicar la orden.'
+    });
   }
 
   try {
-    const cleanNum = order_num ? String(order_num).replace(/^#/, '').trim() : null;
-    const foundRes = id
-      ? await query('SELECT id FROM orders WHERE id = $1 LIMIT 1', [id])
-      : await query('SELECT id FROM orders WHERE UPPER(order_num) = UPPER($1) LIMIT 1', [cleanNum]);
-
-    if (foundRes.rows.length === 0) {
-      return res.status(404).json({ status: 'ERROR', message: 'Orden no encontrada.' });
+    let foundRes = { rows: [] };
+    if (id) {
+      foundRes = await query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [id]);
+    } else if (cleanNum) {
+      foundRes = await query('SELECT * FROM orders WHERE UPPER(order_num) = UPPER($1) LIMIT 1', [cleanNum]);
+    }
+    if (foundRes.rows.length === 0 && cleanPhone.length >= 8) {
+      foundRes = await query(
+        `SELECT * FROM orders
+         WHERE payment_status = 'Pendiente'
+           AND RIGHT(REGEXP_REPLACE(COALESCE(customer_whatsapp, ''), '[^0-9]', '', 'g'), 9) = RIGHT($1, 9)
+         ORDER BY created_at DESC LIMIT 1`,
+        [cleanPhone]
+      );
+    }
+    if (foundRes.rows.length === 0 && cleanName) {
+      foundRes = await query(
+        `SELECT * FROM orders
+         WHERE payment_status = 'Pendiente'
+           AND customer_name ILIKE $1
+         ORDER BY created_at DESC LIMIT 1`,
+        [`%${cleanName}%`]
+      );
     }
 
-    req.params = { ...(req.params || {}), id: foundRes.rows[0].id };
+    if (foundRes.rows.length === 0) {
+      return res.status(404).json({ status: 'ERROR', message: 'Orden pendiente no encontrada.' });
+    }
+
+    const found = foundRes.rows[0];
+    if (found.payment_status === 'Pagado') {
+      return res.json({
+        status: 'OK',
+        alreadyPaid: true,
+        message: `La orden ${found.order_num} ya estaba aprobada y pagada.`,
+        order: found
+      });
+    }
+
+    req.params = { ...(req.params || {}), id: found.id };
     req.body = { ...(req.body || {}), payment_status: 'Pagado' };
     return exports.updateOrderStatus(req, res);
   } catch (err) {
