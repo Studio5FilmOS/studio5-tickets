@@ -229,8 +229,7 @@ async function generateTicketImage({
       }
     }
     if (resolvedQty <= 0) resolvedQty = 1;
-    const ingresosLabel = resolvedQty === 1 ? '1 Ingreso' : `${resolvedQty} Ingresos`;
-    const baseBadge = `Cantidad: ${resolvedQty} (${ingresosLabel})`;
+    const baseBadge = resolvedQty === 1 ? 'Válido por 1 ingreso' : `Válido por ${resolvedQty} ingresos`;
     const badgeText = extractedSeats ? `${baseBadge} · Asientos: ${extractedSeats}` : baseBadge;
 
     const badgeMetrics = measureFitText(badgeText, 'extrabold', 17, 0, 540);
