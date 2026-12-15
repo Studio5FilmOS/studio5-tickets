@@ -290,14 +290,18 @@ async function generateTicketImage({
         .jpeg({ quality: 95 })
         .toBuffer();
 
-      const fileName = `ticket_${safeCode}.jpg`;
-      const filePath = path.join(ticketsDir, fileName);
-      fs.writeFileSync(filePath, jpgBuffer);
+      const stamp = Date.now().toString(36);
+      const versionedFileName = `ticket_${safeCode}_${stamp}.jpg`;
+      const legacyFileName = `ticket_${safeCode}.jpg`;
+      const versionedPath = path.join(ticketsDir, versionedFileName);
+      const legacyPath = path.join(ticketsDir, legacyFileName);
+      fs.writeFileSync(versionedPath, jpgBuffer);
+      fs.writeFileSync(legacyPath, jpgBuffer);
 
       return {
         ticket_code: safeCode,
-        filePath,
-        publicUrl: `${frontendUrl}/tickets/${fileName}`,
+        filePath: versionedPath,
+        publicUrl: `${frontendUrl}/tickets/${versionedFileName}`,
         buffer: jpgBuffer
       };
     } else {
