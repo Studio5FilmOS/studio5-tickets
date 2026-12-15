@@ -1521,3 +1521,314 @@ exports.kaiGetContacts = async (req, res) => {
     res.status(500).json({ status: 'ERROR', message: error.message });
   }
 };
+
+// Tarifa oficial Meta WhatsApp Cloud API - Plantilla Marketing Ecuador / Resto de LATAM ($0.074 USD por mensaje)
+const META_WA_UNIT_COST_USD = parseFloat(process.env.META_WA_MARKETING_COST_USD || '0.074') || 0.074;
+const N8N_BROADCAST_WEBHOOK_URL = process.env.N8N_BROADCAST_WEBHOOK_URL || 'https://studio5-n8n.twoxnx.easypanel.host/webhook/crm-broadcast';
+const VALID_LOGISTICS_TEMPLATES = ['mensaje_directo_studio5', 'comunicado_externo_studio5'];
+
+const sanitizeLogisticsMessageText = (raw) => String(raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+
+const assertCampaignMessagingAccess = async (campaignId, user, res) => {
+  const campRes = await query(
+    `SELECT c.id, c.name, c.organizer_id, c.status, c.message_config, u.name AS organizer_name
+     FROM logistics_campaigns c
+     LEFT JOIN users u ON u.id = c.organizer_id
+     WHERE c.id = $1`,
+    [campaignId]
+  );
+  if (campRes.rows.length === 0) {
+    res.status(404).json({ status: 'ERROR', message: 'Campaña no encontrada.' });
+    return null;
+  }
+  const campaign = campRes.rows[0];
+  if (user?.role !== 'admin' && campaign.organizer_id !== user?.id) {
+    res.status(403).json({ status: 'ERROR', message: 'No tienes permiso para gestionar los mensajes de esta campaña.' });
+    return null;
+  }
+  return campaign;
+};
+
+const getSentPhonesSet = async (campaignId, targetGroup) => {
+  const res = await query(
+    `SELECT sent_phones FROM logistics_message_logs WHERE campaign_id = $1 AND target_group = $2`,
+    [campaignId, targetGroup]
+  );
+  const set = new Set();
+  for (const row of res.rows || []) {
+    const arr = Array.isArray(row.sent_phones) ? row.sent_phones : [];
+    for (const p of arr) {
+      const clean = String(p || '').replace(/\D/g, '');
+      if (clean) set.add(clean);
+    }
+  }
+  return set;
+};
+
+// Obtener borradores, conteos reales (pendientes/entregados) e historial de costos Meta para una campaña
+exports.getCampaignMessaging = async (req, res) => {
+  const { campaign_id } = req.params;
+  try {
+    const campaign = await assertCampaignMessagingAccess(campaign_id, req.user, res);
+    if (!campaign) return;
+
+    const [contacts, sentPendingSet, sentDeliveredSet, logsRes, campaignSpentRes, organizerSpentRes] = await Promise.all([
+      loadGroupedLogisticsContacts({ campaignId: campaign.id }),
+      getSentPhonesSet(campaign.id, 'DISPATCHED'),
+      getSentPhonesSet(campaign.id, 'RECEIVED'),
+      query(
+        `SELECT id, target_group, template_name, sender_brand, message_text,
+                total_targeted, sent_count, failed_count, unit_cost_usd, estimated_cost_usd,
+                sent_by_name, created_at
+         FROM logistics_message_logs
+         WHERE campaign_id = $1
+         ORDER BY created_at DESC
+         LIMIT 25`,
+        [campaign.id]
+      ),
+      query(
+        `SELECT COALESCE(SUM(sent_count), 0)::integer AS total_sent,
+                COALESCE(SUM(estimated_cost_usd), 0)::numeric(10,2) AS total_spent_usd
+         FROM logistics_message_logs
+         WHERE campaign_id = $1`,
+        [campaign.id]
+      ),
+      campaign.organizer_id
+        ? query(
+            `SELECT COALESCE(SUM(sent_count), 0)::integer AS total_sent,
+                    COALESCE(SUM(estimated_cost_usd), 0)::numeric(10,2) AS total_spent_usd
+             FROM logistics_message_logs
+             WHERE organizer_id = $1`,
+            [campaign.organizer_id]
+          )
+        : Promise.resolve({ rows: [{ total_sent: 0, total_spent_usd: 0 }] })
+    ]);
+
+    let pendingTotal = 0, pendingWa = 0, pendingNewWa = 0;
+    let deliveredTotal = 0, deliveredWa = 0, deliveredNewWa = 0;
+
+    for (const c of contacts) {
+      if (c.logistics_status === 'DISPATCHED') {
+        pendingTotal++;
+        if (c.phone) {
+          pendingWa++;
+          if (!sentPendingSet.has(c.phone)) pendingNewWa++;
+        }
+      } else {
+        deliveredTotal++;
+        if (c.phone) {
+          deliveredWa++;
+          if (!sentDeliveredSet.has(c.phone)) deliveredNewWa++;
+        }
+      }
+    }
+
+    const cfg = (campaign.message_config && typeof campaign.message_config === 'object') ? campaign.message_config : {};
+    const campSum = campaignSpentRes.rows[0] || { total_sent: 0, total_spent_usd: 0 };
+    const orgSum = organizerSpentRes.rows[0] || { total_sent: 0, total_spent_usd: 0 };
+
+    res.json({
+      status: 'OK',
+      data: {
+        campaign: {
+          id: campaign.id,
+          name: campaign.name,
+          status: campaign.status,
+          organizer_id: campaign.organizer_id,
+          organizer_name: campaign.organizer_name || 'Organizador'
+        },
+        config: {
+          template_name: VALID_LOGISTICS_TEMPLATES.includes(cfg.template_name) ? cfg.template_name : 'mensaje_directo_studio5',
+          sender_brand: String(cfg.sender_brand || ''),
+          pending_message: String(cfg.pending_message || ''),
+          delivered_message: String(cfg.delivered_message || ''),
+          updated_at: cfg.updated_at || null
+        },
+        unit_cost_usd: META_WA_UNIT_COST_USD,
+        counts: {
+          pending_total: pendingTotal,
+          pending_whatsapp: pendingWa,
+          pending_new_whatsapp: pendingNewWa,
+          delivered_total: deliveredTotal,
+          delivered_whatsapp: deliveredWa,
+          delivered_new_whatsapp: deliveredNewWa
+        },
+        spent_summary: {
+          campaign_sent_messages: parseInt(campSum.total_sent || 0, 10),
+          campaign_spent_usd: parseFloat(campSum.total_spent_usd || 0),
+          organizer_sent_messages: parseInt(orgSum.total_sent || 0, 10),
+          organizer_spent_usd: parseFloat(orgSum.total_spent_usd || 0),
+          unit_cost_usd: META_WA_UNIT_COST_USD
+        },
+        logs: logsRes.rows || []
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ status: 'ERROR', message: error.message });
+  }
+};
+
+// Guardar borradores personalizados de Pendientes y Entregados sin enviar todavía
+exports.saveCampaignMessaging = async (req, res) => {
+  const { campaign_id } = req.params;
+  const { pending_message, delivered_message, template_name, sender_brand } = req.body || {};
+
+  try {
+    const campaign = await assertCampaignMessagingAccess(campaign_id, req.user, res);
+    if (!campaign) return;
+
+    const existing = (campaign.message_config && typeof campaign.message_config === 'object') ? campaign.message_config : {};
+    const nextConfig = {
+      template_name: VALID_LOGISTICS_TEMPLATES.includes(template_name) ? template_name : (existing.template_name || 'mensaje_directo_studio5'),
+      sender_brand: sender_brand !== undefined ? String(sender_brand || '').trim().slice(0, 120) : String(existing.sender_brand || ''),
+      pending_message: pending_message !== undefined ? sanitizeLogisticsMessageText(pending_message).slice(0, 950) : String(existing.pending_message || ''),
+      delivered_message: delivered_message !== undefined ? sanitizeLogisticsMessageText(delivered_message).slice(0, 950) : String(existing.delivered_message || ''),
+      updated_at: new Date().toISOString()
+    };
+
+    await query(
+      `UPDATE logistics_campaigns SET message_config = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(nextConfig), campaign.id]
+    );
+
+    res.json({ status: 'OK', message: 'Borradores guardados correctamente.', data: nextConfig });
+  } catch (error) {
+    res.status(500).json({ status: 'ERROR', message: error.message });
+  }
+};
+
+// Aprobar y disparar envío masivo por KAI hacia Pendientes (DISPATCHED) o Entregados (RECEIVED)
+exports.sendCampaignMessaging = async (req, res) => {
+  const { campaign_id } = req.params;
+  const {
+    target_group,
+    message,
+    template_name = 'mensaje_directo_studio5',
+    sender_brand = '',
+    skip_already_sent = true
+  } = req.body || {};
+
+  const targetGroup = String(target_group || '').trim().toUpperCase();
+  if (!['DISPATCHED', 'RECEIVED'].includes(targetGroup)) {
+    return res.status(400).json({ status: 'ERROR', message: 'target_group debe ser DISPATCHED (Pendientes) o RECEIVED (Entregados).' });
+  }
+
+  const cleanMessage = sanitizeLogisticsMessageText(message).slice(0, 950);
+  if (!cleanMessage) {
+    return res.status(400).json({ status: 'ERROR', message: 'Escribe el mensaje antes de aprobar el envío.' });
+  }
+
+  const tpl = VALID_LOGISTICS_TEMPLATES.includes(template_name) ? template_name : 'mensaje_directo_studio5';
+  const cleanBrand = String(sender_brand || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120);
+
+  try {
+    const campaign = await assertCampaignMessagingAccess(campaign_id, req.user, res);
+    if (!campaign) return;
+
+    const contacts = await loadGroupedLogisticsContacts({ campaignId: campaign.id });
+    const sentSet = skip_already_sent ? await getSentPhonesSet(campaign.id, targetGroup) : new Set();
+
+    const phoneSet = new Set();
+    for (const c of contacts) {
+      if (c.logistics_status !== targetGroup || !c.phone) continue;
+      if (skip_already_sent && sentSet.has(c.phone)) continue;
+      phoneSet.add(c.phone);
+    }
+
+    const targetPhones = Array.from(phoneSet);
+    if (targetPhones.length === 0) {
+      return res.status(400).json({
+        status: 'ERROR',
+        message: skip_already_sent
+          ? 'No hay destinatarios nuevos pendientes de recibir este mensaje en este grupo (todos los teléfonos válidos ya fueron notificados).'
+          : 'No se encontraron destinatarios con WhatsApp válido en este grupo.'
+      });
+    }
+
+    // Guardar borrador actualizado antes de despachar
+    const existingCfg = (campaign.message_config && typeof campaign.message_config === 'object') ? campaign.message_config : {};
+    const nextConfig = {
+      ...existingCfg,
+      template_name: tpl,
+      sender_brand: cleanBrand || existingCfg.sender_brand || '',
+      ...(targetGroup === 'DISPATCHED' ? { pending_message: cleanMessage } : { delivered_message: cleanMessage }),
+      updated_at: new Date().toISOString()
+    };
+    await query(
+      `UPDATE logistics_campaigns SET message_config = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(nextConfig), campaign.id]
+    );
+
+    const groupLabel = targetGroup === 'DISPATCHED' ? 'Pendientes' : 'Entregados';
+    const webhookRes = await fetch(N8N_BROADCAST_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'execute',
+        campaign_name: `${campaign.name} (${groupLabel})`,
+        channel: 'whatsapp',
+        filter_platform: 'tickets-logistica',
+        logistics_campaign_id: campaign.id,
+        logistics_campaign: campaign.name,
+        logistics_status: targetGroup,
+        only_phones: targetPhones,
+        template_name: tpl,
+        sender_brand: cleanBrand || campaign.name,
+        max_recipients: 1500,
+        message: cleanMessage
+      })
+    });
+
+    const n8nData = await webhookRes.json().catch(() => ({}));
+    if (!webhookRes.ok || !n8nData?.ok) {
+      return res.status(502).json({
+        status: 'ERROR',
+        message: n8nData?.error || n8nData?.message || 'El orquestador KAI no pudo completar el envío masivo.'
+      });
+    }
+
+    const sentCount = parseInt(n8nData.sent_whatsapp || 0, 10) || 0;
+    const failedCount = parseInt(n8nData.failed_count || 0, 10) || 0;
+    const sentPhones = Array.isArray(n8nData.sentPhones) ? n8nData.sentPhones : [];
+    const estimatedCostUsd = Math.round(sentCount * META_WA_UNIT_COST_USD * 100) / 100;
+
+    const logRes = await query(
+      `INSERT INTO logistics_message_logs
+       (campaign_id, organizer_id, sent_by, sent_by_name, target_group, template_name, sender_brand, message_text,
+        total_targeted, sent_count, failed_count, unit_cost_usd, estimated_cost_usd, sent_phones, details)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb)
+       RETURNING *`,
+      [
+        campaign.id,
+        campaign.organizer_id || null,
+        req.user?.id || null,
+        req.user?.name || req.user?.email || 'Admin',
+        targetGroup,
+        tpl,
+        cleanBrand || null,
+        cleanMessage,
+        targetPhones.length,
+        sentCount,
+        failedCount,
+        META_WA_UNIT_COST_USD,
+        estimatedCostUsd,
+        JSON.stringify(sentPhones),
+        JSON.stringify({ skip_already_sent, errorsSample: n8nData.errorsSample || [] })
+      ]
+    );
+
+    res.json({
+      status: 'OK',
+      message: `Envío completado para ${campaign.name} (${groupLabel}): ${sentCount} enviados, ${failedCount} fallidos.`,
+      data: {
+        sent_count: sentCount,
+        failed_count: failedCount,
+        unit_cost_usd: META_WA_UNIT_COST_USD,
+        estimated_cost_usd: estimatedCostUsd,
+        log: logRes.rows[0]
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ status: 'ERROR', message: error.message });
+  }
+};

@@ -22,6 +22,11 @@ router.delete('/items/:id', authMiddleware, roleMiddleware(['admin', 'organizer'
 // Asignación de Staff a campañas
 router.post('/campaigns/:campaign_id/assign-staff', authMiddleware, roleMiddleware(['admin', 'organizer']), logisticsController.assignStaff);
 
+// Centro de Mensajes Masivos KAI (exclusivo Admin y Organizador — nunca Staff)
+router.get('/campaigns/:campaign_id/messaging', authMiddleware, roleMiddleware(['admin', 'organizer']), logisticsController.getCampaignMessaging);
+router.put('/campaigns/:campaign_id/messaging', authMiddleware, roleMiddleware(['admin', 'organizer']), logisticsController.saveCampaignMessaging);
+router.post('/campaigns/:campaign_id/messaging/send', authMiddleware, roleMiddleware(['admin', 'organizer']), logisticsController.sendCampaignMessaging);
+
 // Campañas disponibles para el Staff logueado
 router.get('/staff/campaigns', authMiddleware, roleMiddleware(['admin', 'organizer', 'staff']), logisticsController.getStaffCampaigns);
 

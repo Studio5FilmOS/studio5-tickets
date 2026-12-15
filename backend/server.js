@@ -123,8 +123,52 @@ const runMigrations = async () => {
       await query(`INSERT INTO app_migrations (key) VALUES ('otra_vez_navidad_2xninos_10') ON CONFLICT DO NOTHING`);
       console.log('Migration: Promo 2xNinos ($10) activada una sola vez para Otra vez Navidad');
     }
+
+    await query(`ALTER TABLE logistics_campaigns ADD COLUMN IF NOT EXISTS message_config JSONB DEFAULT '{}'::jsonb;`);
+    await query(`
+      CREATE TABLE IF NOT EXISTS logistics_message_logs (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        campaign_id UUID REFERENCES logistics_campaigns(id) ON DELETE CASCADE,
+        organizer_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        sent_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        sent_by_name VARCHAR(255),
+        target_group VARCHAR(30) NOT NULL,
+        template_name VARCHAR(100) NOT NULL DEFAULT 'mensaje_directo_studio5',
+        sender_brand VARCHAR(255),
+        message_text TEXT NOT NULL,
+        total_targeted INTEGER NOT NULL DEFAULT 0,
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        unit_cost_usd NUMERIC(10, 4) NOT NULL DEFAULT 0.0740,
+        estimated_cost_usd NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+        sent_phones JSONB DEFAULT '[]'::jsonb,
+        details JSONB DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_logistics_msg_logs_campaign ON logistics_message_logs(campaign_id, created_at DESC);`);
+
+    const canastaMsgKey = 'canastas_diciembre_default_messages_v1';
+    const canastaMsgCheck = await query(`SELECT 1 FROM app_migrations WHERE key = $1`, [canastaMsgKey]);
+    if (canastaMsgCheck.rows.length === 0) {
+      const defaultMsgCfg = {
+        template_name: 'mensaje_directo_studio5',
+        sender_brand: '',
+        pending_message: 'Este es un mensaje automático de la campaña de canastas navideñas de la Parroquia Santa Teresita del Niño Jesús 🤍 Si te llevaste un cartón, te recordamos traerlo lleno de víveres a la parroquia. Tu generosidad nos ayudará a llegar a más familias damnificadas por el fenómeno de El Niño y compartir la esperanza de esta Navidad 🎁. Si ya entregaste tu canasta, ¡muchas gracias! Puedes omitir este recordatorio.',
+        delivered_message: 'Este es un mensaje automático de la campaña de canastas navideñas de la Parroquia Santa Teresita del Niño Jesús. ¡Tu canasta ya llegó a una familia damnificada por el fenómeno de El Niño! 🎁🤍 Gracias por llenarla de víveres y, sobre todo, de amor. Tu generosidad llevó alimento y esperanza a su hogar en esta Navidad. ¡Que Dios bendiga tu vida y la de tu familia! ✨'
+      };
+      await query(
+        `UPDATE logistics_campaigns
+         SET message_config = $1::jsonb, updated_at = NOW()
+         WHERE id = 'd4600d79-8004-4584-b8e8-3ad9becbf3c9'
+           AND (message_config IS NULL OR message_config = '{}'::jsonb)`,
+        [JSON.stringify(defaultMsgCfg)]
+      );
+      await query(`INSERT INTO app_migrations (key) VALUES ($1) ON CONFLICT DO NOTHING`, [canastaMsgKey]);
+      console.log('Migration: Default message drafts seeded for Canastas Diciembre');
+    }
   } catch (err) {
-    console.log('Migration promo 2xNinos notice:', err.message);
+    console.log('Migration promo / logistics messaging notice:', err.message);
   }
 };
 

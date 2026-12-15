@@ -8,7 +8,7 @@ import StaffNotificationBell from './components/StaffNotificationBell';
 import { getPublicSettings } from './services/settingsService';
 import { 
   Play, ScanLine, Flame, ShieldAlert, LogIn, LogOut, Ticket, 
-  UserPlus, Phone, Lock, Layers, Package, CheckCircle2, ExternalLink, Palette, Tv 
+  UserPlus, Phone, Lock, Layers, Package, CheckCircle2, ExternalLink, Palette, Tv, MessageSquare 
 } from 'lucide-react';
 
 // Importar Vistas (Pages)
@@ -28,6 +28,7 @@ import TermsAndPolicies from './pages/TermsAndPolicies';
 
 // Importar Módulos de Logística y Marca
 import LogisticsAdmin from './pages/admin/LogisticsAdmin';
+import LogisticsMessages from './pages/admin/LogisticsMessages';
 import LogisticsStaff from './pages/staff/LogisticsStaff';
 import BelenDashboard from './pages/BelenDashboard';
 import PrintStickers from './pages/admin/PrintStickers';
@@ -59,6 +60,13 @@ const BottomNavigation = () => {
           <Link to={`/${tenantSlug}/logistica/admin`} className={`mobile-nav-item ${location.pathname.includes('/logistica/admin') ? 'active' : ''}`}>
             <Package size={20} />
             <span>Campañas</span>
+          </Link>
+        )}
+
+        {(isAdmin || isOrganizer) && (
+          <Link to={`/${tenantSlug}/logistica/mensajes`} className={`mobile-nav-item ${location.pathname.includes('/logistica/mensajes') ? 'active' : ''}`}>
+            <MessageSquare size={20} />
+            <span>Mensajes</span>
           </Link>
         )}
 
@@ -313,10 +321,16 @@ const Sidebar = () => {
           {activeWorkspace === 'logistica' ? (
             <>
               {(isAdmin || isOrganizer) && (
-                <Link to={`/${tenantSlug}/logistica/admin`} className={`sidebar-item ${location.pathname.includes('/logistica/admin') ? 'active' : ''}`}>
-                  <Package size={18} />
-                  <span>Campañas & Lotes</span>
-                </Link>
+                <>
+                  <Link to={`/${tenantSlug}/logistica/admin`} className={`sidebar-item ${location.pathname.includes('/logistica/admin') ? 'active' : ''}`}>
+                    <Package size={18} />
+                    <span>Campañas & Lotes</span>
+                  </Link>
+                  <Link to={`/${tenantSlug}/logistica/mensajes`} className={`sidebar-item ${location.pathname.includes('/logistica/mensajes') ? 'active' : ''}`}>
+                    <MessageSquare size={18} />
+                    <span>Mensajes KAI</span>
+                  </Link>
+                </>
               )}
 
               {(user?.role === 'staff' || isAdmin || isOrganizer) && (
@@ -569,6 +583,26 @@ const AppContent = () => {
                 <PrivateRoute allowedRoles={['admin', 'organizer']}>
                   <ModuleGuard requiredModule="logistics">
                     <LogisticsAdmin />
+                  </ModuleGuard>
+                </PrivateRoute>
+              } 
+            />
+            <Route 
+              path="/logistica/mensajes" 
+              element={
+                <PrivateRoute allowedRoles={['admin', 'organizer']}>
+                  <ModuleGuard requiredModule="logistics">
+                    <LogisticsMessages />
+                  </ModuleGuard>
+                </PrivateRoute>
+              } 
+            />
+            <Route 
+              path="/:tenant/logistica/mensajes" 
+              element={
+                <PrivateRoute allowedRoles={['admin', 'organizer']}>
+                  <ModuleGuard requiredModule="logistics">
+                    <LogisticsMessages />
                   </ModuleGuard>
                 </PrivateRoute>
               } 

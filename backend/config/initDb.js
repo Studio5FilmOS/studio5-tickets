@@ -230,6 +230,31 @@ const applyMigrations = async () => {
   await safe("ALTER TABLE staff_invitations ADD COLUMN IF NOT EXISTS can_edit_logistics_records BOOLEAN NOT NULL DEFAULT FALSE;");
   await safe("ALTER TABLE users ADD COLUMN IF NOT EXISTS can_edit_logistics_records BOOLEAN NOT NULL DEFAULT FALSE;");
 
+  // Mensajería masiva KAI por campaña logística y bitácora de costos Meta
+  await safe("ALTER TABLE logistics_campaigns ADD COLUMN IF NOT EXISTS message_config JSONB DEFAULT '{}'::jsonb;");
+  await safe(`
+    CREATE TABLE IF NOT EXISTS logistics_message_logs (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      campaign_id UUID REFERENCES logistics_campaigns(id) ON DELETE CASCADE,
+      organizer_id UUID REFERENCES users(id) ON DELETE SET NULL,
+      sent_by UUID REFERENCES users(id) ON DELETE SET NULL,
+      sent_by_name VARCHAR(255),
+      target_group VARCHAR(30) NOT NULL,
+      template_name VARCHAR(100) NOT NULL DEFAULT 'mensaje_directo_studio5',
+      sender_brand VARCHAR(255),
+      message_text TEXT NOT NULL,
+      total_targeted INTEGER NOT NULL DEFAULT 0,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      unit_cost_usd NUMERIC(10, 4) NOT NULL DEFAULT 0.0740,
+      estimated_cost_usd NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+      sent_phones JSONB DEFAULT '[]'::jsonb,
+      details JSONB DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+  await safe("CREATE INDEX IF NOT EXISTS idx_logistics_msg_logs_campaign ON logistics_message_logs(campaign_id, created_at DESC);");
+
   // Migraciones de datos ejecutadas una sola vez
   await safe(`
     CREATE TABLE IF NOT EXISTS app_migrations (
