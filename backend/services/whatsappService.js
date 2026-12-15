@@ -110,7 +110,7 @@ exports.sendWhatsAppOtpWebhook = async ({ phone, code, name, email }) => {
 /**
  * Sincroniza un contacto/lead/comprador de Studio 5 Tickets con la base centralizada de Marketing
  */
-exports.captureMarketingContact = async ({ full_name, email, phone, source_action, provider, segment_tag, tags, metadata }) => {
+exports.captureMarketingContact = async ({ platform, full_name, email, phone, source_action, provider, segment_tag, tags, metadata }) => {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (!cleanEmail && cleanPhone.length < 8) {
@@ -118,7 +118,7 @@ exports.captureMarketingContact = async ({ full_name, email, phone, source_actio
   }
   const captureUrl = process.env.N8N_CAPTURE_CONTACT_URL || 'https://studio5-n8n.twoxnx.easypanel.host/webhook/capture-contact';
   return postJsonWebhook(captureUrl, {
-    platform: 'studio5-tickets',
+    platform: platform || 'studio5-tickets',
     full_name: full_name || '',
     email: cleanEmail,
     phone: cleanPhone,

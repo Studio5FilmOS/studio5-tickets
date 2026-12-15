@@ -21,10 +21,10 @@ router.post('/whatsapp/test-send', authMiddleware, roleMiddleware(['admin', 'org
 // Reenviar todos los correos pendientes (solo admin)
 router.get('/resend-emails', authMiddleware, roleMiddleware(['admin']), adminEmailController.resendPendingEmails);
 
-// Sincronización CRM y Difusión Email Marketing desde KAI (protegida por clave KAI_BROADCAST_KEY o JWT admin)
+// Sincronización CRM y Difusión Email Marketing desde KAI (protegida por clave KAI_TICKET_SECRET / KAI_BROADCAST_KEY o JWT admin)
 const allowAdminOrBroadcastKey = (req, res, next) => {
-  const configuredKey = String(process.env.KAI_BROADCAST_KEY || '').trim();
-  const reqKey = String(req.headers['x-kai-broadcast-key'] || '').trim();
+  const configuredKey = String(process.env.KAI_TICKET_SECRET || process.env.KAI_BROADCAST_KEY || '').trim();
+  const reqKey = String(req.headers['x-kai-secret'] || req.headers['x-kai-broadcast-key'] || '').trim();
   if (configuredKey && reqKey && reqKey === configuredKey) {
     return next();
   }
