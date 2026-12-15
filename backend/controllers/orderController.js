@@ -495,6 +495,7 @@ exports.createOrder = async (req, res) => {
           event_venue: event.venue,
           schedule_time: schedule.schedule_time,
           ticket_type: targetLocalidad?.nombre || 'General',
+          ticket_count: totalQty,
           ticket_desglose: desglose,
           banner_url: event.banner_url,
           operation_type: newOrder.operation_type || 'Venta'
@@ -733,7 +734,9 @@ async function dispatchPaidOrderTicket(order, tickets, { notify = true, captureE
       event_venue: event.venue,
       schedule_time: schedule.schedule_time,
       ticket_type: order.localidad_breakdown?.nombre || 'General',
+      ticket_count: totalQty,
       ticket_desglose: desglose,
+      seat_label: seatLabels.join(', '),
       banner_url: event.banner_url,
       operation_type: order.operation_type || 'Venta'
     });
@@ -944,7 +947,9 @@ async function dispatchPaidOrderTicket(order, tickets, { notify = true, captureE
       event_venue: event.venue,
       schedule_time: schedule.schedule_time,
       ticket_type: order.localidad_breakdown?.nombre || 'General',
+      ticket_count: totalQty,
       ticket_desglose: desglose,
+      seat_label: seatLabels.join(', '),
       banner_url: event.banner_url,
       operation_type: order.operation_type || 'Venta'
     });
@@ -1100,7 +1105,9 @@ exports.updateOrderStatus = async (req, res) => {
             event_venue: event.venue,
             schedule_time: schedule.schedule_time,
             ticket_type: order.localidad_breakdown?.nombre || 'General',
+            ticket_count: totalQty,
             ticket_desglose: desglose,
+            seat_label: seatLabels.join(', '),
             banner_url: event.banner_url,
             operation_type: order.operation_type || 'Venta'
           });

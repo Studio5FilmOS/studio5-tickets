@@ -154,6 +154,7 @@ async function generateTicketImage({
   event_venue,
   schedule_time,
   ticket_type,
+  ticket_count,
   ticket_desglose,
   seat_label,
   banner_url,
@@ -212,14 +213,25 @@ async function generateTicketImage({
       dateFormatted = String(schedule_time || '');
     }
 
-    // 4. Formatear etiqueta de entrada / desglose de butacas
-    let badgeText = '';
-    if (ticket_desglose) {
-      badgeText = ticket_desglose;
-    } else {
-      const seatText = seat_label ? ` [Butaca: ${seat_label}]` : '';
-      badgeText = `Entrada ${ticket_type || 'General'}${seatText}`;
+    // 4. Formatear etiqueta con cantidad y número de ingresos (el desglose detallado vive en la app)
+    let resolvedQty = parseInt(ticket_count || 0, 10) || 0;
+    const rawDesglose = String(ticket_desglose || '').trim();
+    const seatsMatch = rawDesglose.match(/\[(?:Asientos?|Butacas?):\s*([^\]]+)\]/i);
+    const extractedSeats = seat_label || (seatsMatch ? seatsMatch[1].trim() : '');
+    if (resolvedQty <= 0 && rawDesglose) {
+      const cleaned = rawDesglose.replace(/\[[^\]]*\]/g, '').trim();
+      const xMatch = cleaned.match(/^(\d+)\s*x\b/i) || cleaned.match(/^(\d+)\s+Entradas?\b/i);
+      if (xMatch) {
+        resolvedQty = parseInt(xMatch[1], 10) || 0;
+      } else {
+        const parts = cleaned.match(/\b(\d+)\s*(?:Ad|Ni|3ra|Gen|Adult|Niñ)/gi) || [];
+        resolvedQty = parts.reduce((acc, p) => acc + (parseInt(p, 10) || 0), 0);
+      }
     }
+    if (resolvedQty <= 0) resolvedQty = 1;
+    const ingresosLabel = resolvedQty === 1 ? '1 Ingreso' : `${resolvedQty} Ingresos`;
+    const baseBadge = `Cantidad: ${resolvedQty} (${ingresosLabel})`;
+    const badgeText = extractedSeats ? `${baseBadge} · Asientos: ${extractedSeats}` : baseBadge;
 
     const badgeMetrics = measureFitText(badgeText, 'extrabold', 17, 0, 540);
     const badgeWidth = Math.min(590, Math.max(240, Math.ceil(badgeMetrics.width) + 46));
