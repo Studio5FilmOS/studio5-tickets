@@ -33,6 +33,7 @@ const GroupMessageCard = ({
   templateName,
   senderBrand,
   campaignName,
+  maxBatch = 220,
   unitCostUsd,
   saving,
   sending,
@@ -40,7 +41,8 @@ const GroupMessageCard = ({
   onApproveAndSend
 }) => {
   const cleanLen = sanitizePreviewText(message).length;
-  const targetCount = skipAlreadySent ? newWhatsapp : totalWhatsapp;
+  const eligibleCount = skipAlreadySent ? newWhatsapp : totalWhatsapp;
+  const targetCount = Math.min(eligibleCount, Math.max(1, parseInt(maxBatch, 10) || 220));
   const estimatedBatchUsd = (targetCount * unitCostUsd).toFixed(2);
   const previewText = renderMetaPreview(templateName, senderBrand, message, campaignName);
 
@@ -176,7 +178,9 @@ const GroupMessageCard = ({
             fontSize: '0.78rem'
           }}
         >
-          <span style={{ color: 'var(--text-muted)' }}>Costo estimado Meta WhatsApp ({targetCount} envíos):</span>
+          <span style={{ color: 'var(--text-muted)' }}>
+            Costo estimado Meta WhatsApp ({targetCount}{eligibleCount > targetCount ? ` de ${eligibleCount}` : ''} envíos):
+          </span>
           <strong style={{ color: 'var(--accent)' }}>${estimatedBatchUsd} USD</strong>
         </div>
       </div>
@@ -240,6 +244,7 @@ const LogisticsMessages = () => {
   const [deliveredMessage, setDeliveredMessage] = useState('');
   const [skipPendingSent, setSkipPendingSent] = useState(true);
   const [skipDeliveredSent, setSkipDeliveredSent] = useState(true);
+  const [maxBatch, setMaxBatch] = useState(220);
 
   const [counts, setCounts] = useState({
     pending_total: 0,
@@ -309,6 +314,15 @@ const LogisticsMessages = () => {
     }
   }, [selectedCampaignId, fetchMessagingDetail]);
 
+  const processingLog = logs.find(l => l.details?.status === 'processing') || null;
+  useEffect(() => {
+    if (!processingLog || !selectedCampaignId) return;
+    const timer = setInterval(() => {
+      fetchMessagingDetail(selectedCampaignId);
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [processingLog, selectedCampaignId, fetchMessagingDetail]);
+
   const selectedCampaign = campaigns.find(c => c.id === selectedCampaignId) || null;
   const unitCost = Number(spentSummary?.unit_cost_usd || 0.074);
 
@@ -345,9 +359,11 @@ const LogisticsMessages = () => {
     const isPending = groupKey === 'DISPATCHED';
     const rawMsg = isPending ? pendingMessage : deliveredMessage;
     const skipFlag = isPending ? skipPendingSent : skipDeliveredSent;
-    const targetCount = isPending
+    const eligibleCount = isPending
       ? (skipFlag ? counts.pending_new_whatsapp : counts.pending_whatsapp)
       : (skipFlag ? counts.delivered_new_whatsapp : counts.delivered_whatsapp);
+    const batchLimit = Math.min(1500, Math.max(1, parseInt(maxBatch, 10) || 220));
+    const targetCount = Math.min(eligibleCount, batchLimit);
 
     if (!sanitizePreviewText(rawMsg)) {
       Swal.fire('Mensaje vacío', 'Redacta primero el mensaje antes de aprobar el envío.', 'warning');
@@ -366,7 +382,7 @@ const LogisticsMessages = () => {
       html: `
         <div style="text-align:left; font-size:0.86rem; line-height:1.5; color:#cbd5e1;">
           <p style="margin:0 0 8px 0;"><strong>Campaña:</strong> ${selectedCampaign.name}</p>
-          <p style="margin:0 0 8px 0;"><strong>Destinatarios por WhatsApp:</strong> ${targetCount} personas</p>
+          <p style="margin:0 0 8px 0;"><strong>Destinatarios por WhatsApp en esta tanda:</strong> ${targetCount}${eligibleCount > targetCount ? ` (de ${eligibleCount} elegibles)` : ''} personas</p>
           <p style="margin:0 0 10px 0;"><strong>Costo estimado Meta API:</strong> <span style="color:#DEB841; font-weight:800;">$${estUsd} USD</span> ($${unitCost.toFixed(3)} c/u)</p>
           <div style="background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.12); border-radius:10px; padding:10px; font-size:0.8rem; color:#fff;">
             ${fullPreview.replace(/</g, '&lt;').replace(/>/g, '&gt;')}
@@ -375,7 +391,7 @@ const LogisticsMessages = () => {
       `,
       icon: 'question',
       showCancelButton: true,
-      confirmButtonText: `Sí, enviar a ${targetCount} por KAI`,
+      confirmButtonText: `Sí, iniciar envío a ${targetCount}`,
       cancelButtonText: 'Cancelar',
       confirmButtonColor: isPending ? '#f59e0b' : '#10b981',
       cancelButtonColor: '#334155',
@@ -393,20 +409,19 @@ const LogisticsMessages = () => {
         message: rawMsg,
         template_name: templateName,
         sender_brand: senderBrand,
-        skip_already_sent: skipFlag
+        skip_already_sent: skipFlag,
+        max_batch: batchLimit
       });
 
       if (res.data?.status === 'OK') {
-        const d = res.data.data || {};
         await fetchMessagingDetail(selectedCampaign.id);
         Swal.fire({
           icon: 'success',
-          title: '¡Envío Completado con KAI!',
+          title: '¡Envío Iniciado en Segundo Plano!',
           html: `
-            <div style="font-size:0.88rem; color:#cbd5e1; line-height:1.6;">
-              <p style="margin:0 0 6px 0;"><strong>Enviados con éxito:</strong> ${d.sent_count || 0}</p>
-              <p style="margin:0 0 6px 0;"><strong>Fallidos:</strong> ${d.failed_count || 0}</p>
-              <p style="margin:0;"><strong>Costo Meta registrado:</strong> <span style="color:#DEB841; font-weight:800;">$${Number(d.estimated_cost_usd || 0).toFixed(2)} USD</span></p>
+            <div style="font-size:0.86rem; color:#cbd5e1; line-height:1.6;">
+              <p style="margin:0 0 6px 0;">KAI está despachando por lotes seguros a <strong>${res.data?.data?.total_targeted || targetCount}</strong> destinatarios sin saturar Meta.</p>
+              <p style="margin:0;">Puedes ver el avance en tiempo real justo arriba en esta misma pantalla.</p>
             </div>
           `,
           confirmButtonColor: '#DEB841',
@@ -415,7 +430,7 @@ const LogisticsMessages = () => {
         });
       }
     } catch (err) {
-      Swal.fire('Error en el envío', err?.response?.data?.message || 'No se pudo completar el envío.', 'error');
+      Swal.fire('Error en el envío', err?.response?.data?.message || 'No se pudo iniciar el envío.', 'error');
     } finally {
       setSendingGroup('');
     }
@@ -574,7 +589,68 @@ const LogisticsMessages = () => {
             />
           </div>
         )}
+        <div>
+          <label style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', display: 'block', marginBottom: '6px' }}>
+            Límite por tanda (Meta TIER_250)
+          </label>
+          <input
+            type="number"
+            min={1}
+            max={1500}
+            value={maxBatch}
+            onChange={(e) => setMaxBatch(Math.min(1500, Math.max(1, parseInt(e.target.value, 10) || 220)))}
+            style={{
+              width: '100%',
+              padding: '10px 12px',
+              borderRadius: '10px',
+              background: '#111218',
+              border: '1px solid rgba(255,255,255,0.14)',
+              color: '#fff',
+              fontSize: '0.88rem',
+              fontWeight: 700,
+              marginBottom: 0
+            }}
+          />
+        </div>
       </div>
+
+      {/* Aviso TIER_250 Meta + Progreso en vivo si hay un envío corriendo */}
+      <div
+        className="glass-panel"
+        style={{
+          padding: '12px 16px',
+          borderRadius: '14px',
+          marginBottom: '18px',
+          border: '1px solid rgba(59,130,246,0.35)',
+          background: 'rgba(59,130,246,0.08)',
+          fontSize: '0.78rem',
+          color: '#bfdbfe',
+          lineHeight: 1.5
+        }}
+      >
+        <strong>ℹ️ Límite actual de Meta WhatsApp (TIER_250):</strong> Tu línea oficial permite hasta <strong>250 destinatarios nuevos cada 24h</strong> (dejamos <strong>220</strong> por tanda para no bloquear respuestas de Ads ni boletos QR). Si tu grupo supera 220, envías 220 hoy y mañana vuelves a dar clic para enviar automáticamente solo a los faltantes.
+      </div>
+
+      {processingLog && (
+        <div
+          className="glass-panel"
+          style={{
+            padding: '14px 18px',
+            borderRadius: '14px',
+            marginBottom: '18px',
+            border: '1px solid rgba(245,158,11,0.45)',
+            background: 'rgba(245,158,11,0.1)'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', fontSize: '0.84rem', fontWeight: 800, color: '#fbbf24' }}>
+            <span>⏳ Enviando tanda ({processingLog.target_group === 'DISPATCHED' ? 'Pendientes' : 'Entregados'}) en segundo plano con KAI...</span>
+            <span>{processingLog.sent_count || 0} / {processingLog.total_targeted || 0} enviados ({processingLog.details?.progress_pct || 0}%)</span>
+          </div>
+          <div style={{ width: '100%', height: '8px', borderRadius: '999px', background: 'rgba(0,0,0,0.4)', overflow: 'hidden' }}>
+            <div style={{ width: `${processingLog.details?.progress_pct || 5}%`, height: '100%', background: '#fbbf24', transition: 'width 0.4s ease' }} />
+          </div>
+        </div>
+      )}
 
       {/* Dos paneles separados: Pendientes vs Entregados */}
       {loadingCampaigns ? (
@@ -604,6 +680,7 @@ const LogisticsMessages = () => {
               senderBrand={senderBrand}
               campaignName={selectedCampaign.name}
               unitCostUsd={unitCost}
+              maxBatch={maxBatch}
               saving={savingDraft}
               sending={sendingGroup === 'DISPATCHED'}
               onSaveDraft={handleSaveDrafts}
@@ -627,6 +704,7 @@ const LogisticsMessages = () => {
               senderBrand={senderBrand}
               campaignName={selectedCampaign.name}
               unitCostUsd={unitCost}
+              maxBatch={maxBatch}
               saving={savingDraft}
               sending={sendingGroup === 'RECEIVED'}
               onSaveDraft={handleSaveDrafts}

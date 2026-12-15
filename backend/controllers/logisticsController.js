@@ -1579,7 +1579,7 @@ exports.getCampaignMessaging = async (req, res) => {
       query(
         `SELECT id, target_group, template_name, sender_brand, message_text,
                 total_targeted, sent_count, failed_count, unit_cost_usd, estimated_cost_usd,
-                sent_by_name, created_at
+                sent_by_name, details, created_at
          FROM logistics_message_logs
          WHERE campaign_id = $1
          ORDER BY created_at DESC
@@ -1697,7 +1697,7 @@ exports.saveCampaignMessaging = async (req, res) => {
   }
 };
 
-// Aprobar y disparar envío masivo por KAI hacia Pendientes (DISPATCHED) o Entregados (RECEIVED)
+// Aprobar y disparar envío masivo por KAI en segundo plano por lotes de 25 (sin timeouts y respetando límite Meta TIER_250)
 exports.sendCampaignMessaging = async (req, res) => {
   const { campaign_id } = req.params;
   const {
@@ -1705,7 +1705,8 @@ exports.sendCampaignMessaging = async (req, res) => {
     message,
     template_name = 'mensaje_directo_studio5',
     sender_brand = '',
-    skip_already_sent = true
+    skip_already_sent = true,
+    max_batch = 220
   } = req.body || {};
 
   const targetGroup = String(target_group || '').trim().toUpperCase();
@@ -1720,6 +1721,8 @@ exports.sendCampaignMessaging = async (req, res) => {
 
   const tpl = VALID_LOGISTICS_TEMPLATES.includes(template_name) ? template_name : 'mensaje_directo_studio5';
   const cleanBrand = String(sender_brand || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120);
+  const parsedBatch = parseInt(max_batch, 10);
+  const maxBatch = Math.min(1500, Math.max(1, isNaN(parsedBatch) ? 220 : parsedBatch));
 
   try {
     const campaign = await assertCampaignMessagingAccess(campaign_id, req.user, res);
@@ -1728,15 +1731,15 @@ exports.sendCampaignMessaging = async (req, res) => {
     const contacts = await loadGroupedLogisticsContacts({ campaignId: campaign.id });
     const sentSet = skip_already_sent ? await getSentPhonesSet(campaign.id, targetGroup) : new Set();
 
-    const phoneSet = new Set();
+    const phoneMap = new Map();
     for (const c of contacts) {
       if (c.logistics_status !== targetGroup || !c.phone) continue;
       if (skip_already_sent && sentSet.has(c.phone)) continue;
-      phoneSet.add(c.phone);
+      if (!phoneMap.has(c.phone)) phoneMap.set(c.phone, c);
     }
 
-    const targetPhones = Array.from(phoneSet);
-    if (targetPhones.length === 0) {
+    const allEligiblePhones = Array.from(phoneMap.keys());
+    if (allEligiblePhones.length === 0) {
       return res.status(400).json({
         status: 'ERROR',
         message: skip_already_sent
@@ -1744,6 +1747,8 @@ exports.sendCampaignMessaging = async (req, res) => {
           : 'No se encontraron destinatarios con WhatsApp válido en este grupo.'
       });
     }
+
+    const targetPhones = allEligiblePhones.slice(0, maxBatch);
 
     // Guardar borrador actualizado antes de despachar
     const existingCfg = (campaign.message_config && typeof campaign.message_config === 'object') ? campaign.message_config : {};
@@ -1760,43 +1765,14 @@ exports.sendCampaignMessaging = async (req, res) => {
     );
 
     const groupLabel = targetGroup === 'DISPATCHED' ? 'Pendientes' : 'Entregados';
-    const webhookRes = await fetch(N8N_BROADCAST_WEBHOOK_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: 'execute',
-        campaign_name: `${campaign.name} (${groupLabel})`,
-        channel: 'whatsapp',
-        filter_platform: 'tickets-logistica',
-        logistics_campaign_id: campaign.id,
-        logistics_campaign: campaign.name,
-        logistics_status: targetGroup,
-        only_phones: targetPhones,
-        template_name: tpl,
-        sender_brand: cleanBrand || campaign.name,
-        max_recipients: 1500,
-        message: cleanMessage
-      })
-    });
-
-    const n8nData = await webhookRes.json().catch(() => ({}));
-    if (!webhookRes.ok || !n8nData?.ok) {
-      return res.status(502).json({
-        status: 'ERROR',
-        message: n8nData?.error || n8nData?.message || 'El orquestador KAI no pudo completar el envío masivo.'
-      });
-    }
-
-    const sentCount = parseInt(n8nData.sent_whatsapp || 0, 10) || 0;
-    const failedCount = parseInt(n8nData.failed_count || 0, 10) || 0;
-    const sentPhones = Array.isArray(n8nData.sentPhones) ? n8nData.sentPhones : [];
-    const estimatedCostUsd = Math.round(sentCount * META_WA_UNIT_COST_USD * 100) / 100;
+    const CHUNK_SIZE = 25;
+    const totalChunks = Math.ceil(targetPhones.length / CHUNK_SIZE);
 
     const logRes = await query(
       `INSERT INTO logistics_message_logs
        (campaign_id, organizer_id, sent_by, sent_by_name, target_group, template_name, sender_brand, message_text,
         total_targeted, sent_count, failed_count, unit_cost_usd, estimated_cost_usd, sent_phones, details)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10, 0, '[]'::jsonb, $11::jsonb)
        RETURNING *`,
       [
         campaign.id,
@@ -1808,24 +1784,113 @@ exports.sendCampaignMessaging = async (req, res) => {
         cleanBrand || null,
         cleanMessage,
         targetPhones.length,
-        sentCount,
-        failedCount,
         META_WA_UNIT_COST_USD,
-        estimatedCostUsd,
-        JSON.stringify(sentPhones),
-        JSON.stringify({ skip_already_sent, errorsSample: n8nData.errorsSample || [] })
+        JSON.stringify({ status: 'processing', progress_pct: 0, chunks_done: 0, chunks_total: totalChunks, skip_already_sent, max_batch: maxBatch, errorsSample: [] })
       ]
     );
+    const logRow = logRes.rows[0];
 
     res.json({
       status: 'OK',
-      message: `Envío completado para ${campaign.name} (${groupLabel}): ${sentCount} enviados, ${failedCount} fallidos.`,
+      processing: true,
+      message: `Envío iniciado en segundo plano para ${campaign.name} (${groupLabel}): ${targetPhones.length} destinatarios en ${totalChunks} lotes.`,
       data: {
-        sent_count: sentCount,
-        failed_count: failedCount,
+        log_id: logRow.id,
+        total_targeted: targetPhones.length,
         unit_cost_usd: META_WA_UNIT_COST_USD,
-        estimated_cost_usd: estimatedCostUsd,
-        log: logRes.rows[0]
+        log: logRow
+      }
+    });
+
+    setImmediate(async () => {
+      let sentCount = 0;
+      let failedCount = 0;
+      const sentPhones = [];
+      const errorsSample = [];
+
+      try {
+        for (let idx = 0; idx < targetPhones.length; idx += CHUNK_SIZE) {
+          const chunk = targetPhones.slice(idx, idx + CHUNK_SIZE);
+          const chunkNum = Math.floor(idx / CHUNK_SIZE) + 1;
+          try {
+            const webhookRes = await fetch(N8N_BROADCAST_WEBHOOK_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                mode: 'execute',
+                campaign_name: `${campaign.name} (${groupLabel} #${chunkNum}/${totalChunks})`,
+                channel: 'whatsapp',
+                filter_platform: 'tickets-logistica',
+                logistics_campaign_id: campaign.id,
+                logistics_campaign: campaign.name,
+                logistics_status: targetGroup,
+                only_phones: chunk,
+                template_name: tpl,
+                sender_brand: cleanBrand || campaign.name,
+                max_recipients: 50,
+                message: cleanMessage
+              })
+            });
+            const n8nData = await webhookRes.json().catch(() => ({}));
+            if (webhookRes.ok && n8nData?.ok) {
+              sentCount += parseInt(n8nData.sent_whatsapp || 0, 10) || 0;
+              failedCount += parseInt(n8nData.failed_count || 0, 10) || 0;
+              if (Array.isArray(n8nData.sentPhones)) {
+                for (const sp of n8nData.sentPhones) {
+                  if (!sentPhones.includes(sp)) sentPhones.push(sp);
+                }
+              }
+              if (Array.isArray(n8nData.errorsSample)) {
+                for (const errItem of n8nData.errorsSample) {
+                  if (errorsSample.length < 10) errorsSample.push(errItem);
+                }
+              }
+            } else {
+              failedCount += chunk.length;
+              if (errorsSample.length < 10) errorsSample.push(`chunk_${chunkNum}: ${n8nData?.error || webhookRes.status}`);
+            }
+          } catch (chunkErr) {
+            failedCount += chunk.length;
+            if (errorsSample.length < 10) errorsSample.push(`chunk_${chunkNum}: ${chunkErr.message}`);
+          }
+
+          const estUsd = Math.round(sentCount * META_WA_UNIT_COST_USD * 100) / 100;
+          const pct = Math.min(99, Math.round((chunkNum / totalChunks) * 100));
+          await query(
+            `UPDATE logistics_message_logs
+             SET sent_count = $1, failed_count = $2, estimated_cost_usd = $3, sent_phones = $4::jsonb, details = $5::jsonb
+             WHERE id = $6`,
+            [
+              sentCount,
+              failedCount,
+              estUsd,
+              JSON.stringify(sentPhones),
+              JSON.stringify({ status: chunkNum < totalChunks ? 'processing' : 'completed', progress_pct: chunkNum < totalChunks ? pct : 100, chunks_done: chunkNum, chunks_total: totalChunks, skip_already_sent, max_batch: maxBatch, errorsSample }),
+              logRow.id
+            ]
+          );
+        }
+
+        // Sincronizar contactos notificados en platform_contacts para filtrado en OS Inbox
+        for (const p of sentPhones) {
+          const cObj = phoneMap.get(p);
+          if (!cObj) continue;
+          captureMarketingContact({
+            platform: 'tickets-logistica',
+            full_name: cObj.full_name || 'Amigo(a)',
+            email: cObj.email || '',
+            phone: p,
+            source_action: targetGroup === 'RECEIVED' ? 'logistics_received' : 'logistics_dispatched',
+            segment_tag: campaign.name,
+            metadata: { campaign_id: campaign.id, campaign_name: campaign.name, status: targetGroup }
+          }).catch(() => {});
+        }
+      } catch (fatalErr) {
+        console.error('Error en worker de difusión logística:', fatalErr);
+        await query(
+          `UPDATE logistics_message_logs SET details = $1::jsonb WHERE id = $2`,
+          [JSON.stringify({ status: 'error', error: fatalErr.message, progress_pct: 100, errorsSample }), logRow.id]
+        ).catch(() => {});
       }
     });
   } catch (error) {
