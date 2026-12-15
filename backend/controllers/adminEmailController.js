@@ -194,3 +194,53 @@ exports.broadcastMarketingEmail = async (req, res) => {
 
   res.json({ ok: true, sent, failed });
 };
+
+exports.updateContactName = async (req, res) => {
+  try {
+    const cleanName = String(req.body?.name || req.body?.nombre || '').trim();
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const rawDigits = String(req.body?.phone || req.body?.telefono || '').replace(/\D/g, '');
+    const last9 = rawDigits.length >= 8 ? rawDigits.slice(-9) : '';
+
+    if (cleanName.length < 2 || (!last9 && !cleanEmail)) {
+      return res.status(400).json({ ok: false, error: 'Se requiere nombre y teléfono o email válido.' });
+    }
+
+    let updatedUsers = 0;
+    let updatedOrders = 0;
+
+    if (last9) {
+      const uRes = await query(
+        `UPDATE users SET name = $1
+         WHERE LENGTH(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g')) >= 8
+           AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 9) = $2`,
+        [cleanName, last9]
+      );
+      updatedUsers += uRes.rowCount || 0;
+
+      const oRes = await query(
+        `UPDATE orders SET customer_name = $1
+         WHERE LENGTH(REGEXP_REPLACE(COALESCE(customer_whatsapp, ''), '[^0-9]', '', 'g')) >= 8
+           AND RIGHT(REGEXP_REPLACE(COALESCE(customer_whatsapp, ''), '[^0-9]', '', 'g'), 9) = $2`,
+        [cleanName, last9]
+      );
+      updatedOrders += oRes.rowCount || 0;
+    } else if (cleanEmail) {
+      const uRes = await query(
+        `UPDATE users SET name = $1 WHERE LOWER(TRIM(COALESCE(email, ''))) = $2`,
+        [cleanName, cleanEmail]
+      );
+      updatedUsers += uRes.rowCount || 0;
+
+      const oRes = await query(
+        `UPDATE orders SET customer_name = $1 WHERE LOWER(TRIM(COALESCE(customer_email, ''))) = $2`,
+        [cleanName, cleanEmail]
+      );
+      updatedOrders += oRes.rowCount || 0;
+    }
+
+    res.json({ ok: true, name: cleanName, updated_users: updatedUsers, updated_orders: updatedOrders });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+};

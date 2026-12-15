@@ -33,5 +33,6 @@ const allowAdminOrBroadcastKey = (req, res, next) => {
 
 router.post('/sync-crm', allowAdminOrBroadcastKey, adminEmailController.syncCrmContacts);
 router.post('/broadcast-email', allowAdminOrBroadcastKey, adminEmailController.broadcastMarketingEmail);
+router.post('/update-contact-name', allowAdminOrBroadcastKey, adminEmailController.updateContactName);
 
 module.exports = router;
