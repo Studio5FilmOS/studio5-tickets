@@ -701,6 +701,91 @@ exports.getOrderByNum = async (req, res) => {
   }
 };
 
+// Helper compartido: genera boleto gráfico único de una orden pagada y opcionalmente lo envía por correo/WhatsApp
+async function dispatchPaidOrderTicket(order, tickets, { notify = true, captureEmailOnly = false } = {}) {
+  const eventRes = await query('SELECT * FROM events WHERE id = $1', [order.event_id]);
+  const scheduleRes = await query('SELECT * FROM event_schedules WHERE id = $1', [order.schedule_id]);
+  if (eventRes.rows.length === 0 || scheduleRes.rows.length === 0) {
+    return null;
+  }
+
+  const event = eventRes.rows[0];
+  const schedule = scheduleRes.rows[0];
+  const totalQty = (order.ticket_count_adult + order.ticket_count_child + (parseInt(order.ticket_count_senior || 0))) || tickets.length;
+  let desglose = formatTicketDesglose({
+    cAd: order.ticket_count_adult,
+    cNi: order.ticket_count_child,
+    cSen: order.ticket_count_senior || 0,
+    isSingleRate: event.is_single_rate,
+    localidadName: order.localidad_breakdown?.nombre,
+    totalQty
+  });
+
+  const seatLabels = tickets.map(t => t.seat_label).filter(Boolean);
+  if (seatLabels.length > 0) desglose += ` [Asientos: ${seatLabels.join(', ')}]`;
+
+  let ticketImage = null;
+  try {
+    ticketImage = await generateTicketImage({
+      ticket_code: order.order_num,
+      customer_name: order.customer_name,
+      event_title: event.title,
+      event_venue: event.venue,
+      schedule_time: schedule.schedule_time,
+      ticket_type: order.localidad_breakdown?.nombre || 'General',
+      ticket_desglose: desglose,
+      banner_url: event.banner_url,
+      operation_type: order.operation_type || 'Venta'
+    });
+  } catch (imgErr) {
+    console.error('Error generando imagen de boleto:', imgErr.message);
+  }
+
+  if (notify) {
+    if (order.customer_email) {
+      sendTicketEmail({
+        email: order.customer_email,
+        customerName: order.customer_name,
+        orderNum: order.order_num,
+        eventTitle: event.title,
+        eventVenue: event.venue,
+        scheduleTime: schedule.schedule_time,
+        ticketCount: totalQty,
+        ticketDesglose: desglose,
+        tickets,
+        ticketImages: ticketImage ? [ticketImage] : []
+      }).catch(err => console.error('Error al enviar email al actualizar orden:', err));
+    }
+
+    if (order.customer_whatsapp) {
+      const hostUrl = process.env.FRONTEND_URL || 'https://ticket.studio5film.com';
+      const primaryImage = ticketImage?.publicUrl || `${hostUrl}/boleto/${order.order_num}`;
+      sendWhatsAppTicketWebhook({
+        numero_whatsapp_cliente: order.customer_whatsapp,
+        nombre_cliente: order.customer_name,
+        email_cliente: order.customer_email || '',
+        nombre_evento: event.title,
+        lugar_evento: event.venue,
+        ticket_image_url: primaryImage,
+        orden_numero: order.order_num,
+        total: order.amount_total,
+        localidad: desglose || order.localidad_breakdown?.nombre || 'General'
+      }).catch(err => console.error('Error al enviar WhatsApp Webhook:', err));
+    } else if (captureEmailOnly) {
+      captureMarketingContact({
+        full_name: order.customer_name,
+        email: order.customer_email || '',
+        phone: '',
+        source_action: 'ticket_purchase',
+        segment_tag: event.title,
+        metadata: { orden: order.order_num, total: order.amount_total }
+      }).catch(() => {});
+    }
+  }
+
+  return ticketImage;
+}
+
 // Actualizar estado de pago/operación de la orden
 exports.updateOrderStatus = async (req, res) => {
   const { id } = req.params;
@@ -775,85 +860,7 @@ exports.updateOrderStatus = async (req, res) => {
 
     // Notificaciones al aprobar
     if (payment_status === 'Pagado' && order.payment_status !== 'Pagado') {
-      const eventRes = await query('SELECT * FROM events WHERE id = $1', [order.event_id]);
-      const scheduleRes = await query('SELECT * FROM event_schedules WHERE id = $1', [order.schedule_id]);
-
-      if (eventRes.rows.length > 0 && scheduleRes.rows.length > 0) {
-        const event = eventRes.rows[0];
-        const schedule = scheduleRes.rows[0];
-        const totalQty = (order.ticket_count_adult + order.ticket_count_child + (parseInt(order.ticket_count_senior || 0))) || tickets.length;
-        let desglose = formatTicketDesglose({
-          cAd: order.ticket_count_adult,
-          cNi: order.ticket_count_child,
-          cSen: order.ticket_count_senior || 0,
-          isSingleRate: event.is_single_rate,
-          localidadName: order.localidad_breakdown?.nombre,
-          totalQty
-        });
-        
-        const seatLabels = tickets.map(t => t.seat_label).filter(Boolean);
-        if (seatLabels.length > 0) desglose += ` [Asientos: ${seatLabels.join(', ')}]`;
-
-        // 1. Generar UN SOLO boleto gráfico oficial con el QR que contiene todas las entradas de la compra
-        let ticketImage = null;
-        try {
-          ticketImage = await generateTicketImage({
-            ticket_code: order.order_num,
-            customer_name: order.customer_name,
-            event_title: event.title,
-            event_venue: event.venue,
-            schedule_time: schedule.schedule_time,
-            ticket_type: order.localidad_breakdown?.nombre || 'General',
-            ticket_desglose: desglose,
-            banner_url: event.banner_url,
-            operation_type: order.operation_type || 'Venta'
-          });
-        } catch (imgErr) {
-          console.error('Error generando imagen de boleto en updateOrder:', imgErr.message);
-        }
-
-        // 2. Envío por correo: UN SOLO boleto oficial adjunto y embebido
-        if (order.customer_email) {
-          sendTicketEmail({
-            email: order.customer_email,
-            customerName: order.customer_name,
-            orderNum: order.order_num,
-            eventTitle: event.title,
-            eventVenue: event.venue,
-            scheduleTime: schedule.schedule_time,
-            ticketCount: totalQty,
-            ticketDesglose: desglose,
-            tickets: tickets,
-            ticketImages: ticketImage ? [ticketImage] : []
-          }).catch(err => console.error('Error al enviar email al actualizar orden:', err));
-        }
-
-        // 3. Envío por WhatsApp: UN SOLO boleto gráfico con el QR único que valida todas las entradas
-        if (order.customer_whatsapp) {
-          const hostUrl = process.env.FRONTEND_URL || 'https://ticket.studio5film.com';
-          const primaryImage = ticketImage?.publicUrl || `${hostUrl}/boleto/${order.order_num}`;
-          sendWhatsAppTicketWebhook({
-            numero_whatsapp_cliente: order.customer_whatsapp,
-            nombre_cliente: order.customer_name,
-            email_cliente: order.customer_email || '',
-            nombre_evento: event.title,
-            lugar_evento: event.venue,
-            ticket_image_url: primaryImage,
-            orden_numero: order.order_num,
-            total: order.amount_total,
-            localidad: desglose || order.localidad_breakdown?.nombre || 'General'
-          }).catch(err => console.error('Error al enviar WhatsApp Webhook:', err));
-        } else {
-          captureMarketingContact({
-            full_name: order.customer_name,
-            email: order.customer_email || '',
-            phone: '',
-            source_action: 'ticket_purchase',
-            segment_tag: event.title,
-            metadata: { orden: order.order_num, total: order.amount_total }
-          }).catch(() => {});
-        }
-      }
+      await dispatchPaidOrderTicket(order, tickets, { notify: true, captureEmailOnly: true });
     }
 
     res.json({
@@ -904,6 +911,91 @@ exports.getOrderByNum = async (req, res) => {
     });
   }
 };
+
+// Helper compartido: genera boleto gráfico único de una orden pagada y opcionalmente lo envía por correo/WhatsApp
+async function dispatchPaidOrderTicket(order, tickets, { notify = true, captureEmailOnly = false } = {}) {
+  const eventRes = await query('SELECT * FROM events WHERE id = $1', [order.event_id]);
+  const scheduleRes = await query('SELECT * FROM event_schedules WHERE id = $1', [order.schedule_id]);
+  if (eventRes.rows.length === 0 || scheduleRes.rows.length === 0) {
+    return null;
+  }
+
+  const event = eventRes.rows[0];
+  const schedule = scheduleRes.rows[0];
+  const totalQty = (order.ticket_count_adult + order.ticket_count_child + (parseInt(order.ticket_count_senior || 0))) || tickets.length;
+  let desglose = formatTicketDesglose({
+    cAd: order.ticket_count_adult,
+    cNi: order.ticket_count_child,
+    cSen: order.ticket_count_senior || 0,
+    isSingleRate: event.is_single_rate,
+    localidadName: order.localidad_breakdown?.nombre,
+    totalQty
+  });
+
+  const seatLabels = tickets.map(t => t.seat_label).filter(Boolean);
+  if (seatLabels.length > 0) desglose += ` [Asientos: ${seatLabels.join(', ')}]`;
+
+  let ticketImage = null;
+  try {
+    ticketImage = await generateTicketImage({
+      ticket_code: order.order_num,
+      customer_name: order.customer_name,
+      event_title: event.title,
+      event_venue: event.venue,
+      schedule_time: schedule.schedule_time,
+      ticket_type: order.localidad_breakdown?.nombre || 'General',
+      ticket_desglose: desglose,
+      banner_url: event.banner_url,
+      operation_type: order.operation_type || 'Venta'
+    });
+  } catch (imgErr) {
+    console.error('Error generando imagen de boleto:', imgErr.message);
+  }
+
+  if (notify) {
+    if (order.customer_email) {
+      sendTicketEmail({
+        email: order.customer_email,
+        customerName: order.customer_name,
+        orderNum: order.order_num,
+        eventTitle: event.title,
+        eventVenue: event.venue,
+        scheduleTime: schedule.schedule_time,
+        ticketCount: totalQty,
+        ticketDesglose: desglose,
+        tickets,
+        ticketImages: ticketImage ? [ticketImage] : []
+      }).catch(err => console.error('Error al enviar email al actualizar orden:', err));
+    }
+
+    if (order.customer_whatsapp) {
+      const hostUrl = process.env.FRONTEND_URL || 'https://ticket.studio5film.com';
+      const primaryImage = ticketImage?.publicUrl || `${hostUrl}/boleto/${order.order_num}`;
+      sendWhatsAppTicketWebhook({
+        numero_whatsapp_cliente: order.customer_whatsapp,
+        nombre_cliente: order.customer_name,
+        email_cliente: order.customer_email || '',
+        nombre_evento: event.title,
+        lugar_evento: event.venue,
+        ticket_image_url: primaryImage,
+        orden_numero: order.order_num,
+        total: order.amount_total,
+        localidad: desglose || order.localidad_breakdown?.nombre || 'General'
+      }).catch(err => console.error('Error al enviar WhatsApp Webhook:', err));
+    } else if (captureEmailOnly) {
+      captureMarketingContact({
+        full_name: order.customer_name,
+        email: order.customer_email || '',
+        phone: '',
+        source_action: 'ticket_purchase',
+        segment_tag: event.title,
+        metadata: { orden: order.order_num, total: order.amount_total }
+      }).catch(() => {});
+    }
+  }
+
+  return ticketImage;
+}
 
 // Actualizar estado de pago/operación de la orden
 exports.updateOrderStatus = async (req, res) => {
@@ -1226,10 +1318,31 @@ exports.kaiApproveOrder = async (req, res) => {
 
     const found = foundRes.rows[0];
     if (found.payment_status === 'Pagado') {
+      const { regenerate_only, force_resend } = req.body || {};
+      if (!regenerate_only && !force_resend) {
+        return res.json({
+          status: 'OK',
+          alreadyPaid: true,
+          message: `La orden ${found.order_num} ya estaba aprobada y pagada.`,
+          order: found
+        });
+      }
+
+      const ticketsRes = await query('SELECT * FROM tickets WHERE order_id = $1', [found.id]);
+      const ticketImage = await dispatchPaidOrderTicket(found, ticketsRes.rows, {
+        notify: Boolean(force_resend),
+        captureEmailOnly: false
+      });
+
       return res.json({
         status: 'OK',
         alreadyPaid: true,
-        message: `La orden ${found.order_num} ya estaba aprobada y pagada.`,
+        regenerated: Boolean(ticketImage),
+        resent: Boolean(force_resend),
+        publicUrl: ticketImage?.publicUrl || null,
+        message: force_resend
+          ? `Boleto ${found.order_num} regenerado y reenviado.`
+          : `Boleto ${found.order_num} regenerado correctamente.`,
         order: found
       });
     }

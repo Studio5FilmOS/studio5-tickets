@@ -14,6 +14,7 @@
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
     "nodemailer": "^6.9.13",
+    "opentype.js": "^2.0.2",
     "pg": "^8.11.5",
     "qrcode": "^1.5.4",
     "sharp": "^0.32.6",

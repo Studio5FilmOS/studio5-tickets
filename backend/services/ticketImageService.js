@@ -3,6 +3,7 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const QRCode = require('qrcode');
+const opentype = require('opentype.js');
 
 // Carga segura y tolerante a fallos de sharp (para evitar caídas si el runtime de Node difiere)
 let sharp = null;
@@ -12,15 +13,75 @@ try {
   console.warn('⚠️ [ticketImageService] Sharp no está disponible en este entorno Node:', err.message);
 }
 
-// Fuente embebida en base64 para que Linux/Docker/EasyPanel renderice texto nítido sin cuadros "▯▯▯"
-const FONT_PATH = path.join(__dirname, '..', 'assets', 'fonts', 'Inter.woff2');
-let EMBEDDED_FONT_B64 = '';
-try {
-  if (fs.existsSync(FONT_PATH)) {
-    EMBEDDED_FONT_B64 = fs.readFileSync(FONT_PATH).toString('base64');
+// Cargamos fuentes TTF estáticas con opentype.js para convertir cada texto en rutas SVG (<path>),
+// eliminando por completo la dependencia de Fontconfig/librsvg en Linux/Docker (adiós "▯▯▯").
+const FONTS_DIR = path.join(__dirname, '..', 'assets', 'fonts');
+
+function loadTtfFont(fileName) {
+  try {
+    const fontPath = path.join(FONTS_DIR, fileName);
+    if (!fs.existsSync(fontPath)) return null;
+    const buf = fs.readFileSync(fontPath);
+    const arrayBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    return opentype.parse(arrayBuffer);
+  } catch (err) {
+    console.warn(`⚠️ [ticketImageService] No se pudo cargar ${fileName}:`, err.message);
+    return null;
   }
-} catch (err) {
-  console.warn('⚠️ [ticketImageService] No se pudo cargar Inter.woff2:', err.message);
+}
+
+const FONTS = {
+  medium: loadTtfFont('Inter-Medium.ttf'),
+  bold: loadTtfFont('Inter-Bold.ttf'),
+  extrabold: loadTtfFont('Inter-ExtraBold.ttf')
+};
+
+function getFontByWeight(weight = 'bold') {
+  return FONTS[weight] || FONTS.bold || FONTS.extrabold || FONTS.medium || null;
+}
+
+function sanitizeTextForFont(text, font) {
+  const raw = String(text || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (!font) return raw;
+  return Array.from(raw)
+    .filter((ch) => ch === ' ' || font.charToGlyph(ch).index !== 0)
+    .join('')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function measureFitText(text, weight, baseSize, letterSpacing = 0, maxWidth = 0) {
+  const font = getFontByWeight(weight);
+  const clean = sanitizeTextForFont(text, font);
+  if (!font || !clean) {
+    return { font, clean, effectiveSize: baseSize, trackingEm: 0, width: clean.length * baseSize * 0.55 };
+  }
+  let effectiveSize = baseSize;
+  const minSize = Math.max(10, Math.round(baseSize * 0.52));
+  const measure = (sz) => font.getAdvanceWidth(clean, sz, { kerning: true, letterSpacing: letterSpacing / sz });
+  let width = measure(effectiveSize);
+  while (maxWidth > 0 && width > maxWidth && effectiveSize > minSize) {
+    effectiveSize = Math.max(minSize, Number((effectiveSize - 0.5).toFixed(1)));
+    width = measure(effectiveSize);
+  }
+  return { font, clean, effectiveSize, trackingEm: letterSpacing / effectiveSize, width };
+}
+
+function renderSvgTextPath({ text, weight = 'bold', fontSize = 18, x = 0, y = 0, fill = '#111111', align = 'left', letterSpacing = 0, maxWidth = 0 }) {
+  const { font, clean, effectiveSize, trackingEm, width } = measureFitText(text, weight, fontSize, letterSpacing, maxWidth);
+  if (!clean) return '';
+
+  if (font) {
+    let startX = x;
+    if (align === 'center') startX = x - width / 2;
+    else if (align === 'right') startX = x - width;
+    const svgPath = font.getPath(clean, startX, y, effectiveSize, { kerning: true, letterSpacing: trackingEm });
+    const d = svgPath.toPathData(2);
+    return `<path d="${d}" fill="${fill}" />`;
+  }
+
+  const anchor = align === 'center' ? 'middle' : (align === 'right' ? 'end' : 'start');
+  return `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${fill}" font-family="DejaVu Sans, Arial, sans-serif" font-size="${effectiveSize}" font-weight="700">${escapeXml(clean)}</text>`;
 }
 
 function escapeXml(unsafe) {
@@ -136,7 +197,13 @@ async function generateTicketImage({
       const d = new Date(schedule_time);
       if (!isNaN(d.getTime())) {
         dateFormatted = d.toLocaleDateString('es-EC', {
-          weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit'
+          weekday: 'long',
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          timeZone: 'America/Guayaquil'
         });
       } else {
         dateFormatted = String(schedule_time || '');
@@ -154,18 +221,14 @@ async function generateTicketImage({
       badgeText = `Entrada ${ticket_type || 'General'}${seatText}`;
     }
 
-    const badgeWidth = Math.min(590, Math.max(260, badgeText.length * 12 + 36));
+    const badgeMetrics = measureFitText(badgeText, 'extrabold', 17, 0, 540);
+    const badgeWidth = Math.min(590, Math.max(240, Math.ceil(badgeMetrics.width) + 46));
     const badgeX = Math.round((640 - badgeWidth) / 2);
-    const fontFamily = EMBEDDED_FONT_B64 ? "'StudioTicketSans', sans-serif" : "DejaVu Sans, Arial, sans-serif";
-    const fontStyleBlock = EMBEDDED_FONT_B64
-      ? `<style>@font-face { font-family: 'StudioTicketSans'; src: url('data:font/woff2;base64,${EMBEDDED_FONT_B64}') format('woff2'); font-weight: 100 900; font-style: normal; }</style>`
-      : '';
 
-    // 5. SVG 640x920
+    // 5. SVG 640x920 (todo el texto convertido a trazos vectoriales <path> para compatibilidad universal)
     const svg = `
     <svg width="640" height="920" viewBox="0 0 640 920" xmlns="http://www.w3.org/2000/svg">
       <defs>
-        ${fontStyleBlock}
         <clipPath id="banner-clip">
           <rect x="0" y="0" width="640" height="360" />
         </clipPath>
@@ -181,15 +244,15 @@ async function generateTicketImage({
       }
 
       <!-- Píldora del Banner -->
-      <rect x="20" y="270" width="600" height="74" rx="12" fill="rgba(0,0,0,0.72)" />
-      <text x="36" y="306" fill="#ffffff" font-family="${fontFamily}" font-size="24" font-weight="700">${escapeXml(safeTitle)}</text>
+      <rect x="20" y="270" width="600" height="74" rx="12" fill="rgba(0,0,0,0.74)" />
+      ${renderSvgTextPath({ text: safeTitle, weight: 'bold', fontSize: 24, x: 36, y: 306, fill: '#ffffff', align: 'left', maxWidth: 568 })}
       <path d="M43 317c-3.3 0-6 2.6-6 5.9 0 4.4 6 10.6 6 10.6s6-6.2 6-10.6c0-3.3-2.7-5.9-6-5.9zm0 8a2.1 2.1 0 1 1 0-4.2 2.1 2.1 0 0 1 0 4.2z" fill="#f59e0b" />
-      <text x="55" y="331" fill="#e5e7eb" font-family="${fontFamily}" font-size="16" font-weight="500">${escapeXml(safeVenue)}</text>
+      ${renderSvgTextPath({ text: safeVenue, weight: 'medium', fontSize: 16, x: 56, y: 331, fill: '#e5e7eb', align: 'left', maxWidth: 548 })}
 
       <!-- Badge Cortesía si aplica -->
       ${operation_type === 'Cortesia' ? `
         <rect x="20" y="20" width="130" height="34" rx="8" fill="#e50914" />
-        <text x="85" y="43" text-anchor="middle" fill="#ffffff" font-family="${fontFamily}" font-size="16" font-weight="800" letter-spacing="1">CORTESÍA</text>
+        ${renderSvgTextPath({ text: 'CORTESÍA', weight: 'extrabold', fontSize: 16, x: 85, y: 43, fill: '#ffffff', align: 'center', letterSpacing: 1, maxWidth: 114 })}
       ` : ''}
 
       <!-- Línea perforada con muescas circulares -->
@@ -198,19 +261,19 @@ async function generateTicketImage({
       <line x1="22" y1="370" x2="618" y2="370" stroke="#dddddd" stroke-width="4" stroke-dasharray="10,10" />
 
       <!-- Sección Espectador -->
-      <text x="320" y="420" text-anchor="middle" fill="#888888" font-family="${fontFamily}" font-size="18" font-weight="600" letter-spacing="2">ESPECTADOR</text>
-      <text x="320" y="458" text-anchor="middle" fill="#111111" font-family="${fontFamily}" font-size="26" font-weight="800">${escapeXml(safeName).toUpperCase()}</text>
+      ${renderSvgTextPath({ text: 'ESPECTADOR', weight: 'bold', fontSize: 16, x: 320, y: 418, fill: '#888888', align: 'center', letterSpacing: 2 })}
+      ${renderSvgTextPath({ text: safeName.toUpperCase(), weight: 'extrabold', fontSize: 26, x: 320, y: 458, fill: '#111111', align: 'center', maxWidth: 576 })}
 
       <!-- QR Code y Código de Orden -->
       <image href="${qrDataUrl}" x="200" y="485" width="240" height="240" />
-      <text x="320" y="755" text-anchor="middle" fill="#555555" font-family="${fontFamily}" font-size="17" font-weight="700" letter-spacing="1">${escapeXml(safeCode)}</text>
+      ${renderSvgTextPath({ text: safeCode, weight: 'bold', fontSize: 17, x: 320, y: 755, fill: '#555555', align: 'center', letterSpacing: 0.8, maxWidth: 580 })}
 
       <!-- Fecha y Hora -->
-      <text x="320" y="805" text-anchor="middle" fill="#555555" font-family="${fontFamily}" font-size="16" font-weight="600">${escapeXml(dateFormatted)}</text>
+      ${renderSvgTextPath({ text: dateFormatted, weight: 'bold', fontSize: 16, x: 320, y: 805, fill: '#555555', align: 'center', maxWidth: 580 })}
 
       <!-- Píldora de Entradas / Butacas -->
       <rect x="${badgeX}" y="835" width="${badgeWidth}" height="44" rx="10" fill="#ffebeb" />
-      <text x="320" y="863" text-anchor="middle" fill="#d32f2f" font-family="${fontFamily}" font-size="17" font-weight="800">${escapeXml(badgeText)}</text>
+      ${renderSvgTextPath({ text: badgeText, weight: 'extrabold', fontSize: 17, x: 320, y: 863, fill: '#d32f2f', align: 'center', maxWidth: 540 })}
     </svg>
     `;
 
