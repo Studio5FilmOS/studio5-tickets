@@ -177,7 +177,7 @@ exports.getCustomerDatabase = async (req, res) => {
           COALESCE(o.customer_name, 'Cliente') as name,
           COALESCE(MAX(o.customer_whatsapp), '') as phone,
           COUNT(DISTINCT o.id) as total_orders,
-          COALESCE(SUM(COALESCE(o.ticket_count_adult, 0) + COALESCE(o.ticket_count_child, 0)), 0) as total_tickets,
+          COALESCE(SUM(COALESCE(o.ticket_count_adult, 0) + COALESCE(o.ticket_count_child, 0) + COALESCE(o.ticket_count_senior, 0)), 0) as total_tickets,
           COALESCE(SUM(o.amount_total), 0) as total_spent,
           MAX(o.created_at) as last_purchase,
           COALESCE(STRING_AGG(DISTINCT e.title, ', '), '') as events_attended
@@ -196,7 +196,7 @@ exports.getCustomerDatabase = async (req, res) => {
           COALESCE(o.customer_name, 'Cliente') as name,
           COALESCE(MAX(o.customer_whatsapp), '') as phone,
           COUNT(DISTINCT o.id) as total_orders,
-          COALESCE(SUM(COALESCE(o.ticket_count_adult, 0) + COALESCE(o.ticket_count_child, 0)), 0) as total_tickets,
+          COALESCE(SUM(COALESCE(o.ticket_count_adult, 0) + COALESCE(o.ticket_count_child, 0) + COALESCE(o.ticket_count_senior, 0)), 0) as total_tickets,
           COALESCE(SUM(o.amount_total), 0) as total_spent,
           MAX(o.created_at) as last_purchase,
           COALESCE(STRING_AGG(DISTINCT e.title, ', '), '') as events_attended
@@ -237,8 +237,8 @@ exports.getOrganizersCommissionMetrics = async (req, res) => {
         u.debt_balance, 
         u.created_at,
         COUNT(DISTINCT e.id) as total_events,
-        COALESCE(SUM(CASE WHEN o.payment_status = 'Pagado' THEN (o.ticket_count_adult + o.ticket_count_child) ELSE 0 END), 0) as total_paid_tickets,
-        COALESCE(SUM(CASE WHEN o.payment_status = 'Pagado' THEN (o.ticket_count_adult + o.ticket_count_child) * 0.50 ELSE 0 END), 0) as total_commission_generated,
+        COALESCE(SUM(CASE WHEN o.payment_status = 'Pagado' THEN (o.ticket_count_adult + o.ticket_count_child + COALESCE(o.ticket_count_senior, 0)) ELSE 0 END), 0) as total_paid_tickets,
+        COALESCE(SUM(CASE WHEN o.payment_status = 'Pagado' THEN (o.ticket_count_adult + o.ticket_count_child + COALESCE(o.ticket_count_senior, 0)) * 0.50 ELSE 0 END), 0) as total_commission_generated,
         COALESCE(SUM(CASE WHEN o.payment_status = 'Pagado' THEN o.amount_total ELSE 0 END), 0) as total_box_office_gross
       FROM users u
       LEFT JOIN events e ON e.organizer_id = u.id

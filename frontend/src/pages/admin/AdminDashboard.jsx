@@ -32,7 +32,12 @@ const EXCEL_COLUMNS = [
   { id: 'schedule_time', label: 'Función / Horario', category: 'Función' },
   { id: 'ticket_count_adult', label: 'Boletos Adultos', category: 'Boletos' },
   { id: 'ticket_count_child', label: 'Boletos Niños', category: 'Boletos' },
+  { id: 'ticket_count_senior', label: 'Boletos 3ra Edad / Disc. (50%)', category: 'Boletos' },
   { id: 'total_tickets', label: 'Total de Boletos', category: 'Boletos' },
+  { id: 'senior_doc_type', label: 'Tipo Descuento (3ra Edad / Disc.)', category: 'Descuento Teatro' },
+  { id: 'senior_doc_name', label: 'Nombre Beneficiario Descuento', category: 'Descuento Teatro' },
+  { id: 'senior_doc_number', label: 'Cédula / Carnet Beneficiario', category: 'Descuento Teatro' },
+  { id: 'senior_doc_url', label: 'Documento Cédula / Carnet (URL)', category: 'Descuento Teatro' },
   { id: 'amount_total', label: 'Valor Total ($)', category: 'Pago' },
   { id: 'payment_method', label: 'Método de Pago', category: 'Pago' },
   { id: 'bank_name', label: 'Banco', category: 'Pago' },
@@ -62,8 +67,9 @@ const AdminDashboard = () => {
   const [showExportModal, setShowExportModal] = useState(false);
   const [selectedColumns, setSelectedColumns] = useState([
     'order_num', 'customer_name', 'customer_whatsapp', 'customer_email',
-    'event_title', 'schedule_time', 'total_tickets', 'amount_total',
-    'payment_method', 'payment_status', 'created_at'
+    'event_title', 'schedule_time', 'ticket_count_senior', 'senior_doc_type',
+    'senior_doc_name', 'senior_doc_number', 'senior_doc_url',
+    'total_tickets', 'amount_total', 'payment_method', 'payment_status', 'created_at'
   ]);
   
   // Estado para gestión de localidades en eventos
@@ -1317,7 +1323,7 @@ const AdminDashboard = () => {
   // Métricas transparentes y exactas calculadas sobre el evento seleccionado
   const metrics = eventOrders.reduce((acc, o) => {
     const netVal = parseFloat(o.amount_net) > 0 ? parseFloat(o.amount_net) : (parseFloat(o.amount_total) || 0);
-    const totalT = (parseInt(o.ticket_count_adult) + parseInt(o.ticket_count_child)) || 0;
+    const totalT = (parseInt(o.ticket_count_adult) + parseInt(o.ticket_count_child) + (parseInt(o.ticket_count_senior) || 0)) || 0;
     const norm = getNormalizedStatus(o.payment_status);
 
     if (norm === 'Pagado') {
@@ -1405,12 +1411,15 @@ const AdminDashboard = () => {
           createdFormatted = String(o.created_at || 'N/A');
         }
 
-        const totalT = (parseInt(o.ticket_count_adult) || 0) + (parseInt(o.ticket_count_child) || 0);
+        const totalT = (parseInt(o.ticket_count_adult) || 0) + (parseInt(o.ticket_count_child) || 0) + (parseInt(o.ticket_count_senior) || 0);
         const amountTotal = parseFloat(o.amount_total || 0).toFixed(2);
         const customerName = String(o.customer_name || 'N/A');
         const eventTitle = String(o.event_title || o.title || 'N/A');
         const billingName = String(o.billing_name || '');
         const billingAddress = String(o.billing_address || '');
+        const resolvedSeniorUrl = o.senior_doc_url
+          ? (String(o.senior_doc_url).startsWith('http') ? o.senior_doc_url : `${window.location.origin}${o.senior_doc_url}`)
+          : 'N/A';
 
         const colMap = {
           order_num: String(o.order_num || ''),
@@ -1421,7 +1430,12 @@ const AdminDashboard = () => {
           schedule_time: dateFormatted,
           ticket_count_adult: String(o.ticket_count_adult || 0),
           ticket_count_child: String(o.ticket_count_child || 0),
+          ticket_count_senior: String(o.ticket_count_senior || 0),
           total_tickets: String(totalT),
+          senior_doc_type: String(o.senior_doc_type || 'N/A'),
+          senior_doc_name: String(o.senior_doc_name || 'N/A'),
+          senior_doc_number: String(o.senior_doc_number || 'N/A'),
+          senior_doc_url: resolvedSeniorUrl,
           amount_total: amountTotal,
           payment_method: String(o.payment_method || 'N/A'),
           bank_name: String(o.bank_name || 'N/A'),
@@ -2215,7 +2229,7 @@ const AdminDashboard = () => {
                   const dateFormatted = o.schedule_time
                     ? new Date(o.schedule_time).toLocaleDateString('es-EC', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
                     : 'Sin fecha';
-                  const totalT = parseInt(o.ticket_count_adult || 0) + parseInt(o.ticket_count_child || 0);
+                  const totalT = parseInt(o.ticket_count_adult || 0) + parseInt(o.ticket_count_child || 0) + parseInt(o.ticket_count_senior || 0);
                   const normStatus = getNormalizedStatus(o.payment_status);
                   const isPaid = normStatus === 'Pagado';
                   const isPending = normStatus === 'Pendiente';
@@ -2278,8 +2292,32 @@ const AdminDashboard = () => {
                         <span style={{ color: 'var(--accent)', fontWeight: '700' }}>${parseFloat(o.amount_total || 0).toFixed(2)} · {o.payment_method}</span>
                       </div>
 
+                      {(parseInt(o.ticket_count_senior || 0) > 0 || o.senior_doc_number) && (
+                        <div style={{
+                          marginBottom: '10px', padding: '8px 12px', borderRadius: '10px',
+                          background: 'rgba(222,184,65,0.08)', border: '1px solid rgba(222,184,65,0.28)',
+                          fontSize: '0.75rem', color: '#f3d98b', display: 'flex', flexWrap: 'wrap', gap: '6px 14px', alignItems: 'center'
+                        }}>
+                          <span>🪪 <b>{o.senior_doc_type || '3ra Edad/Disc.'}:</b> {o.ticket_count_senior || 1} entrada(s)</span>
+                          {o.senior_doc_name && <span>👤 {o.senior_doc_name}</span>}
+                          {o.senior_doc_number && <span>🆔 {o.senior_doc_number}</span>}
+                        </div>
+                      )}
+
                       {/* Acciones */}
                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        {o.senior_doc_url && (
+                          <button
+                            onClick={() => setSelectedReceiptUrl(o.senior_doc_url)}
+                            style={{
+                              flex: '1 1 180px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
+                              padding: '8px', borderRadius: '10px', border: '1px solid rgba(222,184,65,0.35)', cursor: 'pointer',
+                              background: 'rgba(222,184,65,0.12)', color: '#DEB841', fontWeight: '700', fontSize: '0.78rem'
+                            }}
+                          >
+                            🪪 Ver Cédula / Carnet
+                          </button>
+                        )}
                         {o.comprobante_url ? (
                           <button
                             onClick={() => setSelectedReceiptUrl(o.comprobante_url)}
@@ -3703,7 +3741,7 @@ const AdminDashboard = () => {
                 const dateFormatted = o.schedule_time
                   ? new Date(o.schedule_time).toLocaleDateString('es-EC', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
                   : 'Sin fecha';
-                const totalT = parseInt(o.ticket_count_adult || 0) + parseInt(o.ticket_count_child || 0);
+                const totalT = parseInt(o.ticket_count_adult || 0) + parseInt(o.ticket_count_child || 0) + parseInt(o.ticket_count_senior || 0);
 
                 return (
                   <div key={o.id} className="glass-panel" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '15px' }}>
@@ -3727,7 +3765,29 @@ const AdminDashboard = () => {
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
                         <p style={{ margin: 0 }}>🎬 <b>Evento:</b> <span style={{ color: '#fff' }}>{o.event_title}</span></p>
                         <p style={{ margin: 0 }}>📅 <b>Función:</b> <span style={{ color: '#fff' }}>{dateFormatted}</span></p>
-                        <p style={{ margin: 0 }}>🎟️ <b>Cantidad:</b> <span style={{ color: '#fff' }}>{totalT} entradas ({o.desglose || `${o.ticket_count_adult} Ad / ${o.ticket_count_child} Ni`})</span></p>
+                        <p style={{ margin: 0 }}>🎟️ <b>Cantidad:</b> <span style={{ color: '#fff' }}>{totalT} entradas ({o.desglose || `${o.ticket_count_adult} Ad / ${o.ticket_count_child} Ni${parseInt(o.ticket_count_senior || 0) > 0 ? ` / ${o.ticket_count_senior} 3ra Edad/Disc.` : ''}`})</span></p>
+                        {(parseInt(o.ticket_count_senior || 0) > 0 || o.senior_doc_number) && (
+                          <div style={{
+                            padding: '8px 12px', borderRadius: '8px',
+                            background: 'rgba(222,184,65,0.08)', border: '1px solid rgba(222,184,65,0.28)',
+                            color: '#f3d98b', fontSize: '0.76rem'
+                          }}>
+                            🪪 <b>{o.senior_doc_type || 'Adulto Mayor / Discapacidad'}:</b> {o.senior_doc_name || o.customer_name} · <b>Doc:</b> {o.senior_doc_number || 'Sin número'}
+                            {o.senior_doc_url && (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedReceiptUrl(o.senior_doc_url)}
+                                style={{
+                                  marginLeft: '10px', padding: '4px 10px', borderRadius: '6px',
+                                  border: '1px solid rgba(222,184,65,0.4)', background: 'rgba(222,184,65,0.16)',
+                                  color: '#DEB841', fontWeight: 700, cursor: 'pointer', fontSize: '0.74rem'
+                                }}
+                              >
+                                Ver Cédula / Carnet
+                              </button>
+                            )}
+                          </div>
+                        )}
                         <p style={{ margin: 0 }}>📞 <b>Whatsapp:</b> <span style={{ color: '#fff' }}>{o.customer_whatsapp || 'N/A'}</span></p>
                         <p style={{ margin: 0 }}>📧 <b>Email:</b> <span style={{ color: '#fff' }}>{o.customer_email || 'N/A'}</span></p>
                         <p style={{ margin: 0, fontSize: '1rem', color: 'var(--accent)', fontWeight: '800', marginTop: '6px' }}>💰 Monto: ${parseFloat(o.amount_total || 0).toFixed(2)}</p>

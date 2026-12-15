@@ -75,6 +75,11 @@ const runMigrations = async () => {
   try {
     await query('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS localidad_id UUID REFERENCES localidades(id) ON DELETE SET NULL;');
     await query('CREATE INDEX IF NOT EXISTS idx_tickets_localidad ON tickets(localidad_id);');
+    await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ticket_count_senior INTEGER NOT NULL DEFAULT 0;');
+    await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_type VARCHAR(60);');
+    await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_number VARCHAR(80);');
+    await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_name VARCHAR(255);');
+    await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_url TEXT;');
     await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS localidad_breakdown JSONB;');
     await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_final_consumer BOOLEAN NOT NULL DEFAULT TRUE;');
     await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS billing_id_number VARCHAR(50);');

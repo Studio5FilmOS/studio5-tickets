@@ -76,7 +76,7 @@ exports.getAllEvents = async (req, res) => {
       // Obtener funciones
       const schedulesRes = await query(
         `SELECT es.id, es.schedule_time,
-         COALESCE(SUM(o.ticket_count_adult + o.ticket_count_child), 0)::integer as sold_tickets
+         COALESCE(SUM(o.ticket_count_adult + o.ticket_count_child + COALESCE(o.ticket_count_senior, 0)), 0)::integer as sold_tickets
          FROM event_schedules es
          LEFT JOIN orders o ON o.schedule_id = es.id AND o.payment_status != 'Anulado'
          WHERE es.event_id = $1
@@ -144,7 +144,7 @@ exports.getEventById = async (req, res) => {
     // Obtener funciones
     const schedulesRes = await query(
       `SELECT es.id, es.schedule_time,
-       COALESCE(SUM(o.ticket_count_adult + o.ticket_count_child), 0)::integer as sold_tickets
+       COALESCE(SUM(o.ticket_count_adult + o.ticket_count_child + COALESCE(o.ticket_count_senior, 0)), 0)::integer as sold_tickets
        FROM event_schedules es
        LEFT JOIN orders o ON o.schedule_id = es.id AND o.payment_status != 'Anulado'
        WHERE es.event_id = $1

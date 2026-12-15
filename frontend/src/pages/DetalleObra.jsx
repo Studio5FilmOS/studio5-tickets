@@ -152,6 +152,15 @@ const DetalleObra = () => {
   // Para eventos no numerados
   const [cantAdultos, setCantAdultos] = useState(() => getDraft('cantAdultos', 1));
   const [cantNinos, setCantNinos] = useState(() => getDraft('cantNinos', 0));
+  const [cantAdultoMayor, setCantAdultoMayor] = useState(() => getDraft('cantAdultoMayor', 0));
+
+  // Verificación de Adulto Mayor (edad) o Discapacidad (carnet) para reporte al teatro
+  const [seniorDocType, setSeniorDocType] = useState(() => getDraft('seniorDocType', 'Adulto Mayor'));
+  const [seniorDocName, setSeniorDocName] = useState(() => getDraft('seniorDocName', ''));
+  const [seniorDocNumber, setSeniorDocNumber] = useState(() => getDraft('seniorDocNumber', ''));
+  const [seniorDocUrl, setSeniorDocUrl] = useState(() => getDraft('seniorDocUrl', ''));
+  const [seniorDocFileName, setSeniorDocFileName] = useState(() => getDraft('seniorDocFileName', ''));
+  const [uploadingSeniorDoc, setUploadingSeniorDoc] = useState(false);
 
   // Para eventos numerados
   const [selectedSeats, setSelectedSeats] = useState(() => getDraft('selectedSeats', []));
@@ -179,13 +188,17 @@ const DetalleObra = () => {
   useEffect(() => {
     const draft = {
       scheduleId, selectedLocalidadId, tipoVenta, metodoPago, banco, bancoOtro, numTransaccion,
-      nombre, whatsapp, email, cantAdultos, cantNinos, selectedSeats,
+      nombre, whatsapp, email, cantAdultos, cantNinos, cantAdultoMayor,
+      seniorDocType, seniorDocName, seniorDocNumber, seniorDocUrl, seniorDocFileName,
+      selectedSeats,
       isFinalConsumer, billingIdNumber, billingName, billingAddress, billingEmail
     };
     sessionStorage.setItem(`draft_order_${id}`, JSON.stringify(draft));
   }, [
     scheduleId, selectedLocalidadId, tipoVenta, metodoPago, banco, bancoOtro, numTransaccion,
-    nombre, whatsapp, email, cantAdultos, cantNinos, selectedSeats,
+    nombre, whatsapp, email, cantAdultos, cantNinos, cantAdultoMayor,
+    seniorDocType, seniorDocName, seniorDocNumber, seniorDocUrl, seniorDocFileName,
+    selectedSeats,
     isFinalConsumer, billingIdNumber, billingName, billingAddress, billingEmail, id
   ]);
 
@@ -307,8 +320,14 @@ const DetalleObra = () => {
             nombre,
             email,
             whatsapp,
-            cantAdultos,
-            cantNinos,
+            localidad_id: selectedLocalidadId || null,
+            cantAdultos: numAdultos,
+            cantNinos: numNinos,
+            cantAdultoMayor: numAdultoMayor,
+            senior_doc_type: numAdultoMayor > 0 ? seniorDocType : null,
+            senior_doc_number: numAdultoMayor > 0 ? seniorDocNumber.trim() : null,
+            senior_doc_name: numAdultoMayor > 0 ? (seniorDocName.trim() || nombre) : null,
+            senior_doc_url: numAdultoMayor > 0 ? seniorDocUrl : null,
             tipoVenta: 'Venta',
             metodoPago: 'Payphone',
             seat_labels: selectedSeats,
@@ -382,13 +401,21 @@ const DetalleObra = () => {
     else if (new Date() <= new Date(event.promo_deadline)) promoActiva = true;
   }
 
-  const priceAd = promoActiva && event.promo_type === 'Preventa' ? parseFloat(event.price_promo) : parseFloat(event.price_adult);
-  const priceNi = parseFloat(event.price_child);
-
-  const numAdultos = event.has_assigned_seats ? Math.max(0, selectedSeats.length - cantNinos) : cantAdultos;
-  const numNinos = event.has_assigned_seats ? cantNinos : cantNinos;
-  const totalQty = event.has_assigned_seats ? selectedSeats.length : (cantAdultos + cantNinos);
+  const baseAdultPrice = parseFloat(event.price_adult) || 0;
+  const priceAd = promoActiva && event.promo_type === 'Preventa' ? parseFloat(event.price_promo) : baseAdultPrice;
+  const priceNi = parseFloat(event.price_child) || 0;
   const selectedLocalidad = event.localidades?.find(l => l.id === selectedLocalidadId);
+  const baseSeniorSource = selectedLocalidad ? parseFloat(selectedLocalidad.precio || 0) : baseAdultPrice;
+  const priceSenior = Math.round(baseSeniorSource * 0.5 * 100) / 100;
+
+  const numNinos = event.has_assigned_seats ? Math.min(cantNinos, selectedSeats.length) : cantNinos;
+  const numAdultoMayor = event.has_assigned_seats
+    ? Math.min(cantAdultoMayor, Math.max(0, selectedSeats.length - numNinos))
+    : cantAdultoMayor;
+  const numAdultos = event.has_assigned_seats
+    ? Math.max(0, selectedSeats.length - numNinos - numAdultoMayor)
+    : cantAdultos;
+  const totalQty = event.has_assigned_seats ? selectedSeats.length : (cantAdultos + cantNinos + cantAdultoMayor);
 
   const calculatePayphoneSurcharge = (subtotal) => {
     if (subtotal <= 0) return 0;
@@ -400,39 +427,41 @@ const DetalleObra = () => {
   const calculateTotal = () => {
     if (tipoVenta === 'Cortesia') return 0;
 
-    // Si el evento cuenta con localidades múltiples
-    if (selectedLocalidad) {
-      return totalQty * parseFloat(selectedLocalidad.precio);
-    }
-    
+    // 50% Adulto Mayor / Discapacidad aplica SIEMPRE sobre taquilla general/base y NO se acumula con promos
     let total = 0;
-    if (event.is_single_rate) {
+    const regularQtySingleOrLoc = Math.max(0, totalQty - numAdultoMayor);
+
+    if (selectedLocalidad) {
+      total = (regularQtySingleOrLoc * parseFloat(selectedLocalidad.precio || 0)) + (numAdultoMayor * priceSenior);
+    } else if (event.is_single_rate) {
       if (promoActiva && event.promo_type === '2x1') {
-        total = (Math.floor(totalQty / 2) * parseFloat(event.price_adult)) + ((totalQty % 2) * parseFloat(event.price_adult));
+        total = ((Math.floor(regularQtySingleOrLoc / 2) * baseAdultPrice) + ((regularQtySingleOrLoc % 2) * baseAdultPrice)) + (numAdultoMayor * priceSenior);
       } else {
-        total = totalQty * priceAd;
+        total = (regularQtySingleOrLoc * priceAd) + (numAdultoMayor * priceSenior);
       }
     } else {
       const promoChildPrice = parseFloat(event.price_promo) || 0;
       if (promoActiva && event.promo_type === '2x1') {
-        total = ((Math.floor(numAdultos / 2) * parseFloat(event.price_adult)) + ((numAdultos % 2) * parseFloat(event.price_adult))) + (numNinos * priceNi);
+        total = ((Math.floor(numAdultos / 2) * baseAdultPrice) + ((numAdultos % 2) * baseAdultPrice)) + (numNinos * priceNi) + (numAdultoMayor * priceSenior);
       } else if (promoActiva && event.promo_type === '2xNinos' && promoChildPrice > 0) {
-        total = (numAdultos * priceAd) + ((Math.floor(numNinos / 2) * promoChildPrice) + ((numNinos % 2) * priceNi));
+        total = (numAdultos * priceAd) + ((Math.floor(numNinos / 2) * promoChildPrice) + ((numNinos % 2) * priceNi)) + (numAdultoMayor * priceSenior);
       } else {
-        total = (numAdultos * priceAd) + (numNinos * priceNi);
+        total = (numAdultos * priceAd) + (numNinos * priceNi) + (numAdultoMayor * priceSenior);
       }
     }
-    return total;
+    return Math.round(total * 100) / 100;
   };
 
   const toggleSeat = (seat) => {
     if (bookedSeats.includes(seat)) return;
     
     if (selectedSeats.includes(seat)) {
-      setSelectedSeats(selectedSeats.filter(s => s !== seat));
-      if (cantNinos >= selectedSeats.length) {
-        setCantNinos(Math.max(0, selectedSeats.length - 2));
-      }
+      const nextSeats = selectedSeats.filter(s => s !== seat);
+      setSelectedSeats(nextSeats);
+      const nextNinos = Math.min(cantNinos, nextSeats.length);
+      if (nextNinos !== cantNinos) setCantNinos(nextNinos);
+      const nextSenior = Math.min(cantAdultoMayor, Math.max(0, nextSeats.length - nextNinos));
+      if (nextSenior !== cantAdultoMayor) setCantAdultoMayor(nextSenior);
     } else {
       setSelectedSeats([...selectedSeats, seat]);
     }
@@ -476,6 +505,11 @@ const DetalleObra = () => {
       localidad_id: selectedLocalidadId || null,
       cantAdultos: numAdultos,
       cantNinos: numNinos,
+      cantAdultoMayor: numAdultoMayor,
+      senior_doc_type: numAdultoMayor > 0 ? seniorDocType : null,
+      senior_doc_number: numAdultoMayor > 0 ? seniorDocNumber.trim() : null,
+      senior_doc_name: numAdultoMayor > 0 ? (seniorDocName.trim() || nombre) : null,
+      senior_doc_url: numAdultoMayor > 0 ? seniorDocUrl : null,
       tipoVenta: isStaff ? tipoVenta : 'Venta',
       metodoPago: met,
       banco: bankName,
@@ -581,6 +615,41 @@ const DetalleObra = () => {
     reader.readAsDataURL(file);
   };
 
+  // Auxiliar para subir foto/PDF de Cédula (Adulto Mayor) o Carnet (Discapacidad) para reporte al teatro
+  const handleSeniorDocFileChange = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
+      Swal.fire('Formato inválido', 'Por favor sube una foto (JPG, PNG) o PDF de la cédula o carnet.', 'error');
+      return;
+    }
+
+    if (file.size > 8 * 1024 * 1024) {
+      Swal.fire('Archivo muy grande', 'El documento no debe pesar más de 8MB.', 'warning');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      setUploadingSeniorDoc(true);
+      try {
+        const res = await api.post('/orders/upload-discount-doc', { fileData: ev.target.result });
+        if (res.data?.status === 'OK' && res.data.url) {
+          setSeniorDocUrl(res.data.url);
+          setSeniorDocFileName(file.name);
+        } else {
+          Swal.fire('Error', res.data?.message || 'No se pudo subir el documento.', 'error');
+        }
+      } catch (err) {
+        Swal.fire('Error', err.response?.data?.message || 'No se pudo subir el documento de verificación.', 'error');
+      } finally {
+        setUploadingSeniorDoc(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleRegisterClick = (e) => {
     e.preventDefault();
 
@@ -592,6 +661,21 @@ const DetalleObra = () => {
     if (!event.has_assigned_seats && totalQty > disponibles) {
       Swal.fire('Aforo Excedido', `No quedan suficientes asientos disponibles (${disponibles} restantes).`, 'warning');
       return;
+    }
+
+    if (!isStaff && numAdultoMayor > 0) {
+      if (uploadingSeniorDoc) {
+        Swal.fire('Subiendo documento', 'Espera un segundo a que termine de subirse la cédula o carnet.', 'info');
+        return;
+      }
+      if (!seniorDocNumber.trim() || !seniorDocUrl) {
+        Swal.fire(
+          'Verificación Requerida',
+          'Para aplicar el 50% (Adulto Mayor / Discapacidad), ingresa el N.º de cédula o carnet y adjunta la foto/PDF correspondiente para verificación y reporte al teatro.',
+          'warning'
+        );
+        return;
+      }
     }
 
     if (metodoPago === 'Payphone') {
@@ -642,7 +726,7 @@ const DetalleObra = () => {
             <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', margin: '6px 0' }}>🎬 <b>Evento:</b> {event.title}</p>
             <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', margin: '6px 0' }}>📅 <b>Función:</b> {dateFormatted}</p>
             <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', margin: '6px 0' }}>📍 <b>Lugar:</b> {event.venue}</p>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', margin: '6px 0' }}>🎟️ <b>Cantidad:</b> {order.ticket_count_adult + order.ticket_count_child} entradas</p>
+            <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', margin: '6px 0' }}>🎟️ <b>Cantidad:</b> {(order.ticket_count_adult || 0) + (order.ticket_count_child || 0) + (order.ticket_count_senior || 0)} entradas</p>
             <p style={{ fontSize: '0.95rem', color: 'var(--accent)', fontWeight: '700', marginTop: '12px', paddingTop: '10px', borderTop: '1px solid rgba(255,255,255,0.08)' }}>💰 Total a Reservar: ${parseFloat(order.amount_total).toFixed(2)}</p>
           </div>
 
@@ -733,7 +817,7 @@ const DetalleObra = () => {
             {order.customer_whatsapp && (
               <a 
                 href={`https://wa.me/${order.customer_whatsapp.startsWith('0') ? '593' + order.customer_whatsapp.substring(1) : order.customer_whatsapp}?text=${encodeURIComponent(
-                  `¡Hola ${order.customer_name}! Aquí tienes tu e-ticket oficial de acceso para *${event.title}*.\n\n*Código QR Único:* ${order.order_num}\n*Entradas:* ${totalQty} (${event.is_single_rate ? 'General' : `${numAdultos} Adultos / ${numNinos} Niños`})\n${seatsText ? `*${seatsText}*\n` : ''}*Función:* ${dateFormatted}\n*Lugar:* ${event.venue}\n\n🎟️ *VER E-TICKET ONLINE EN TU CELULAR:* \n${window.location.origin}/boleto/${tickets[0].ticket_code}`
+                  `¡Hola ${order.customer_name}! Aquí tienes tu e-ticket oficial de acceso para *${event.title}*.\n\n*Código QR Único:* ${order.order_num}\n*Entradas:* ${totalQty} (${event.is_single_rate ? (numAdultoMayor > 0 ? `${numAdultos} Gen / ${numAdultoMayor} 3ra Edad` : 'General') : `${numAdultos} Adultos / ${numNinos} Niños${numAdultoMayor > 0 ? ` / ${numAdultoMayor} 3ra Edad/Disc.` : ''}`})\n${seatsText ? `*${seatsText}*\n` : ''}*Función:* ${dateFormatted}\n*Lugar:* ${event.venue}\n\n🎟️ *VER E-TICKET ONLINE EN TU CELULAR:* \n${window.location.origin}/boleto/${tickets[0].ticket_code}`
                 )}`}
                 target="_blank" 
                 rel="noreferrer"
@@ -1241,19 +1325,36 @@ const DetalleObra = () => {
             {selectedSeats.length > 0 && (
               <div className="glass-card" style={{ marginBottom: '20px' }}>
                 <p style={{ fontWeight: 'bold', marginBottom: '8px' }}>Asientos Seleccionados: {selectedSeats.join(', ')}</p>
-                {!event.is_single_rate && (
+                {!event.is_single_rate && !selectedLocalidad && (
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '15px', marginTop: '10px' }}>
-                    <label style={{ marginBottom: '0' }}>¿Cuántos son Niños?</label>
+                    <label style={{ marginBottom: '0' }}>¿Cuántos son Niños (${priceNi.toFixed(2)})?</label>
                     <input 
                       type="number" 
-                      value={cantNinos} 
-                      onChange={(e) => setCantNinos(Math.min(selectedSeats.length, Math.max(0, parseInt(e.target.value) || 0)))}
+                      value={numNinos} 
+                      onChange={(e) => {
+                        const v = Math.min(selectedSeats.length, Math.max(0, parseInt(e.target.value) || 0));
+                        setCantNinos(v);
+                        if (cantAdultoMayor > selectedSeats.length - v) {
+                          setCantAdultoMayor(Math.max(0, selectedSeats.length - v));
+                        }
+                      }}
                       min="0"
                       max={selectedSeats.length}
                       style={{ width: '80px', marginBottom: '0', textAlign: 'center' }}
                     />
                   </div>
                 )}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '15px', marginTop: '10px' }}>
+                  <label style={{ marginBottom: '0' }}>♿ Adulto Mayor / Discapacidad (50% · ${priceSenior.toFixed(2)}):</label>
+                  <input 
+                    type="number" 
+                    value={numAdultoMayor} 
+                    onChange={(e) => setCantAdultoMayor(Math.min(Math.max(0, selectedSeats.length - numNinos), Math.max(0, parseInt(e.target.value) || 0)))}
+                    min="0"
+                    max={Math.max(0, selectedSeats.length - numNinos)}
+                    style={{ width: '80px', marginBottom: '0', textAlign: 'center' }}
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -1270,10 +1371,10 @@ const DetalleObra = () => {
               )}
             </div>
 
-            <div style={{ display: 'flex', gap: '15px', marginBottom: '20px' }}>
-              <div style={{ flex: '1', background: 'rgba(0,0,0,0.3)', padding: '12px', borderRadius: '10px', border: '1px solid var(--glass-border)', textAlign: 'center' }}>
-                <label style={{ color: 'var(--text-primary)' }}>
-                  {event.is_single_rate ? 'GENERAL' : 'ADULTOS'} (${priceAd.toFixed(2)})
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: '12px', marginBottom: '10px' }}>
+              <div style={{ background: 'rgba(0,0,0,0.3)', padding: '12px', borderRadius: '10px', border: '1px solid var(--glass-border)', textAlign: 'center' }}>
+                <label style={{ color: 'var(--text-primary)', fontSize: '0.78rem' }}>
+                  {(event.is_single_rate || selectedLocalidad) ? 'GENERAL' : 'ADULTOS'} (${(selectedLocalidad ? parseFloat(selectedLocalidad.precio || 0) : priceAd).toFixed(2)})
                 </label>
                 <input 
                   type="number" 
@@ -1284,9 +1385,9 @@ const DetalleObra = () => {
                 />
               </div>
 
-              {!event.is_single_rate && (
-                <div style={{ flex: '1', background: 'rgba(0,0,0,0.3)', padding: '12px', borderRadius: '10px', border: '1px solid var(--glass-border)', textAlign: 'center' }}>
-                  <label style={{ color: 'var(--text-primary)' }}>NIÑOS (${priceNi.toFixed(2)})</label>
+              {!event.is_single_rate && !selectedLocalidad && (
+                <div style={{ background: 'rgba(0,0,0,0.3)', padding: '12px', borderRadius: '10px', border: '1px solid var(--glass-border)', textAlign: 'center' }}>
+                  <label style={{ color: 'var(--text-primary)', fontSize: '0.78rem' }}>NIÑOS (${priceNi.toFixed(2)})</label>
                   <input 
                     type="number" 
                     value={cantNinos} 
@@ -1296,6 +1397,114 @@ const DetalleObra = () => {
                   />
                 </div>
               )}
+
+              <div style={{ background: 'rgba(222,184,65,0.06)', padding: '12px', borderRadius: '10px', border: '1px solid rgba(222,184,65,0.28)', textAlign: 'center' }}>
+                <label style={{ color: 'var(--accent)', fontSize: '0.75rem', fontWeight: 'bold', display: 'block' }}>
+                  3RA EDAD / DISC.
+                  <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)', fontWeight: 'normal' }}>(50% · ${priceSenior.toFixed(2)})</span>
+                </label>
+                <input 
+                  type="number" 
+                  value={cantAdultoMayor} 
+                  onChange={(e) => setCantAdultoMayor(Math.max(0, parseInt(e.target.value) || 0))}
+                  min="0"
+                  style={{ textAlign: 'center', marginBottom: '0', fontSize: '1.2rem', fontWeight: 'bold', marginTop: '6px' }}
+                />
+              </div>
+            </div>
+
+            <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '18px', textAlign: 'center', lineHeight: 1.4 }}>
+              ♿ Descuento 50% Adulto Mayor / Discapacidad aplica sobre taquilla general (${baseSeniorSource.toFixed(2)} → ${priceSenior.toFixed(2)}). No acumulable con otras promociones.
+            </p>
+          </div>
+        )}
+
+        {/* Verificación obligatoria de Cédula (Adulto Mayor) o Carnet (Discapacidad) para reporte al teatro */}
+        {numAdultoMayor > 0 && (
+          <div className="glass-card fade-in" style={{ marginBottom: '20px', border: '1px solid rgba(222,184,65,0.35)', background: 'rgba(222,184,65,0.04)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+              <span style={{ fontSize: '1.1rem' }}>🪪</span>
+              <h4 style={{ margin: 0, fontSize: '0.92rem', color: 'var(--accent)', fontWeight: 800 }}>
+                Verificación Adulto Mayor / Discapacidad (Reporte al Teatro)
+              </h4>
+            </div>
+            <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '12px', lineHeight: 1.45 }}>
+              Para validar el 50% de descuento y enviarlo en el reporte oficial al teatro, ingresa los datos y adjunta foto o PDF de la <b>cédula</b> (65+ años) o <b>carnet de discapacidad</b>.
+            </p>
+
+            <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
+              {[
+                { val: 'Adulto Mayor', label: '👴 Adulto Mayor (65+)' },
+                { val: 'Discapacidad', label: '♿ Discapacidad (Carnet)' }
+              ].map(opt => (
+                <button
+                  key={opt.val}
+                  type="button"
+                  onClick={() => setSeniorDocType(opt.val)}
+                  style={{
+                    flex: 1, padding: '8px 10px', borderRadius: '8px', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer',
+                    border: seniorDocType === opt.val ? '1px solid var(--accent)' : '1px solid var(--glass-border)',
+                    background: seniorDocType === opt.val ? 'rgba(222,184,65,0.18)' : 'rgba(0,0,0,0.3)',
+                    color: seniorDocType === opt.val ? '#fff' : 'var(--text-muted)'
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px', marginBottom: '12px' }}>
+              <div>
+                <label style={{ fontSize: '0.68rem' }}>
+                  {seniorDocType === 'Discapacidad' ? 'N.º de Carnet o Cédula *' : 'N.º de Cédula (para verificar edad) *'}
+                </label>
+                <input
+                  type="text"
+                  value={seniorDocNumber}
+                  onChange={e => setSeniorDocNumber(e.target.value)}
+                  placeholder={seniorDocType === 'Discapacidad' ? 'Ej. MSP-123456 / 0912345678' : 'Ej. 0912345678'}
+                  style={{ marginBottom: 0 }}
+                  required={!isStaff}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '0.68rem' }}>Nombre completo del beneficiario</label>
+                <input
+                  type="text"
+                  value={seniorDocName}
+                  onChange={e => setSeniorDocName(e.target.value)}
+                  placeholder={nombre || 'Nombre como consta en el documento'}
+                  style={{ marginBottom: 0 }}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label style={{ fontSize: '0.68rem', display: 'block', marginBottom: '6px' }}>
+                {seniorDocType === 'Discapacidad' ? 'Foto o PDF del Carnet de Discapacidad *' : 'Foto o PDF de la Cédula (frontal legible) *'}
+              </label>
+              <label
+                style={{
+                  display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
+                  padding: '12px', borderRadius: '10px', cursor: uploadingSeniorDoc ? 'wait' : 'pointer',
+                  border: seniorDocUrl ? '1px solid var(--success)' : '1px dashed rgba(222,184,65,0.45)',
+                  background: seniorDocUrl ? 'rgba(52,199,89,0.08)' : 'rgba(0,0,0,0.25)',
+                  color: seniorDocUrl ? 'var(--success)' : '#fff', fontSize: '0.8rem', fontWeight: 700, marginBottom: 0
+                }}
+              >
+                <Upload size={16} />
+                {uploadingSeniorDoc
+                  ? 'Subiendo documento...'
+                  : seniorDocUrl
+                    ? `Documento cargado: ${seniorDocFileName || 'Cédula / Carnet'}`
+                    : 'Seleccionar Foto o PDF de Cédula / Carnet'}
+                <input
+                  type="file"
+                  accept="image/*,application/pdf"
+                  onChange={handleSeniorDocFileChange}
+                  style={{ display: 'none' }}
+                />
+              </label>
             </div>
           </div>
         )}

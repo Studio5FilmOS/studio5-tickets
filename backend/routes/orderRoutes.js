@@ -8,6 +8,9 @@ const roleMiddleware = require('../middleware/roleMiddleware');
 // Crear Orden (Público - Comprador o POS Admin/Staff)
 router.post('/', optionalAuthMiddleware, orderController.createOrder);
 
+// Subida previa de documento de respaldo (cédula / carnet 3ra edad o discapacidad)
+router.post('/upload-discount-doc', optionalAuthMiddleware, orderController.uploadDiscountDoc);
+
 // Aprobación protegida desde KAI tras verificación humana
 router.post('/kai-approve', orderController.kaiApproveOrder);
 

@@ -95,7 +95,7 @@ const OrdenView = () => {
     weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit'
   });
 
-  const totalQty = parseInt(order.ticket_count_adult || 0) + parseInt(order.ticket_count_child || 0);
+  const totalQty = parseInt(order.ticket_count_adult || 0) + parseInt(order.ticket_count_child || 0) + parseInt(order.ticket_count_senior || 0);
 
   return (
     <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%' }}>

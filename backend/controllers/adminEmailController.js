@@ -37,10 +37,13 @@ exports.resendPendingEmails = async (req, res) => {
     const results = [];
 
     for (const order of orders) {
-      const totalQty = order.ticket_count_adult + order.ticket_count_child;
+      const cAd = parseInt(order.ticket_count_adult || 0);
+      const cNi = parseInt(order.ticket_count_child || 0);
+      const cSen = parseInt(order.ticket_count_senior || 0);
+      const totalQty = cAd + cNi + cSen;
       let desglose = order.is_single_rate
-        ? `${totalQty} Entradas`
-        : `${order.ticket_count_adult} Ad / ${order.ticket_count_child} Ni`;
+        ? (cSen > 0 ? `${totalQty} Entradas (${cAd} Gen / ${cSen} 3ra Edad/Disc.)` : `${totalQty} Entradas`)
+        : [`${cAd} Ad`, `${cNi} Ni`, ...(cSen > 0 ? [`${cSen} 3ra Edad/Disc.`] : [])].join(' / ');
 
       // Buscar tickets de la orden
       const ticketsRes = await query(

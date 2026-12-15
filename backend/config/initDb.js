@@ -85,9 +85,14 @@ const applyMigrations = async () => {
     );
   `);
 
-  // Columna comprobante_url y ticket_count_child en orders (si no existe ya)
+  // Columna comprobante_url, ticket_count_child y verificación Adulto Mayor/Discapacidad en orders
   await safe("ALTER TABLE orders ADD COLUMN IF NOT EXISTS comprobante_url TEXT;");
   await safe("ALTER TABLE orders ADD COLUMN IF NOT EXISTS ticket_count_child INTEGER NOT NULL DEFAULT 0;");
+  await safe("ALTER TABLE orders ADD COLUMN IF NOT EXISTS ticket_count_senior INTEGER NOT NULL DEFAULT 0;");
+  await safe("ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_type VARCHAR(60);");
+  await safe("ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_number VARCHAR(80);");
+  await safe("ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_name VARCHAR(255);");
+  await safe("ALTER TABLE orders ADD COLUMN IF NOT EXISTS senior_doc_url TEXT;");
 
   // Permisos de módulos para usuarios (Cartelera y Logística)
   await safe("ALTER TABLE users ADD COLUMN IF NOT EXISTS module_cartelera BOOLEAN DEFAULT TRUE;");

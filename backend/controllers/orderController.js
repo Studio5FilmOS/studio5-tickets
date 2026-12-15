@@ -9,48 +9,88 @@ const path = require('path');
 
 const PLATFORM_FEE_PER_TICKET = parseFloat(process.env.PLATFORM_FEE_PER_TICKET || '0.50');
 
-// Helper para guardar el comprobante de transferencia desde Base64
-const saveReceiptFile = (base64Data) => {
-  if (!base64Data) return null;
-  if (typeof base64Data === 'string' && /^https?:\/\//i.test(base64Data.trim())) {
-    return base64Data.trim();
+// Helper compartido para guardar archivos subidos desde Base64 (comprobantes o documentos de respaldo)
+const saveUploadedAsset = (rawValue, folder = 'receipts', prefix = 'recibo') => {
+  if (!rawValue) return null;
+  if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim();
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/uploads/')) {
+      return trimmed;
+    }
   }
-  if (!base64Data.startsWith('data:')) return null;
+  if (typeof rawValue !== 'string' || !rawValue.startsWith('data:')) return null;
 
   try {
-    const matches = base64Data.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+    const matches = rawValue.match(/^data:([A-Za-z0-9.+\/-]+);base64,(.+)$/);
     if (!matches || matches.length !== 3) {
       throw new Error('Formato base64 inválido');
     }
 
-    const fileType = matches[1];
+    const fileType = matches[1].toLowerCase();
     const buffer = Buffer.from(matches[2], 'base64');
-    
+    if (buffer.length > 8 * 1024 * 1024) {
+      throw new Error('El archivo supera el límite de 8MB');
+    }
+
     let extension = 'jpg';
     if (fileType.includes('png')) extension = 'png';
+    else if (fileType.includes('webp')) extension = 'webp';
     else if (fileType.includes('pdf')) extension = 'pdf';
-    else if (fileType.includes('jpeg')) extension = 'jpg';
-    
-    const fileName = `recibo-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}.${extension}`;
-    const uploadDir = path.join(__dirname, '..', 'public', 'uploads', 'receipts');
-    
+
+    const fileName = `${prefix}-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}.${extension}`;
+    const uploadDir = path.join(__dirname, '..', 'public', 'uploads', folder);
+
     fs.mkdirSync(uploadDir, { recursive: true });
-    
-    const filePath = path.join(uploadDir, fileName);
-    fs.writeFileSync(filePath, buffer);
-    
-    return `/uploads/receipts/${fileName}`;
+    fs.writeFileSync(path.join(uploadDir, fileName), buffer);
+
+    return `/uploads/${folder}/${fileName}`;
   } catch (err) {
-    console.error('Error al guardar comprobante de transferencia:', err);
+    console.error(`Error al guardar archivo (${folder}):`, err);
     return null;
   }
+};
+
+const saveReceiptFile = (base64Data) => saveUploadedAsset(base64Data, 'receipts', 'recibo');
+const saveDiscountDocFile = (base64Data) => saveUploadedAsset(base64Data, 'discounts', 'doc');
+
+const formatTicketDesglose = ({ cAd = 0, cNi = 0, cSen = 0, isSingleRate = false, localidadName = null, totalQty = 0 }) => {
+  const ad = parseInt(cAd || 0) || 0;
+  const ni = parseInt(cNi || 0) || 0;
+  const sen = parseInt(cSen || 0) || 0;
+  const qty = parseInt(totalQty || 0) || (ad + ni + sen);
+
+  if (localidadName) {
+    return sen > 0 ? `${qty}x ${localidadName} (${sen} 3ra Edad/Disc.)` : `${qty}x ${localidadName}`;
+  }
+  if (isSingleRate) {
+    return sen > 0 ? `${qty} Entradas (${ad} Gen / ${sen} 3ra Edad/Disc.)` : `${qty} Entradas`;
+  }
+  const parts = [];
+  if (ad > 0) parts.push(`${ad} Ad`);
+  if (ni > 0) parts.push(`${ni} Ni`);
+  if (sen > 0) parts.push(`${sen} 3ra Edad/Disc.`);
+  return parts.length > 0 ? parts.join(' / ') : `${ad} Ad / ${ni} Ni`;
+};
+
+exports.uploadDiscountDoc = async (req, res) => {
+  const { fileData } = req.body || {};
+  if (!fileData) {
+    return res.status(400).json({ status: 'ERROR', message: 'Adjunta la imagen o PDF de la cédula o carnet.' });
+  }
+  const url = saveDiscountDocFile(fileData);
+  if (!url) {
+    return res.status(400).json({ status: 'ERROR', message: 'No se pudo procesar el documento (máx. 8MB, formato JPG, PNG, WEBP o PDF).' });
+  }
+  return res.json({ status: 'OK', url });
 };
 
 // Crear una venta o reserva
 exports.createOrder = async (req, res) => {
   const {
     idEvento, fecha: scheduleId, nombre, email, whatsapp,
-    cantAdultos, cantNinos, tipoVenta, metodoPago, banco, numTransaccion,
+    cantAdultos, cantNinos, cantAdultoMayor, cantSenior,
+    senior_doc_type, senior_doc_number, senior_doc_name, senior_doc_url, senior_doc_file,
+    tipoVenta, metodoPago, banco, numTransaccion,
     seat_labels, clientTxId, localidad_id,
     // Campos de facturación
     is_final_consumer, billing_id_number, billing_name, billing_address, billing_email,
@@ -65,9 +105,10 @@ exports.createOrder = async (req, res) => {
     });
   }
 
-  const cAd = parseInt(cantAdultos) || 0;
-  const cNi = parseInt(cantNinos) || 0;
-  let totalQty = cAd + cNi;
+  const cAd = Math.max(0, parseInt(cantAdultos) || 0);
+  const cNi = Math.max(0, parseInt(cantNinos) || 0);
+  const cSen = Math.max(0, parseInt(cantAdultoMayor ?? cantSenior ?? 0) || 0);
+  let totalQty = cAd + cNi + cSen;
 
   if (totalQty <= 0 && (!seat_labels || seat_labels.length === 0)) {
     return res.status(400).json({
@@ -87,6 +128,18 @@ exports.createOrder = async (req, res) => {
     return res.status(400).json({
       status: 'ERROR',
       message: 'El comprobante de pago es obligatorio para procesar la transferencia bancaria.'
+    });
+  }
+
+  const cleanSeniorDocNumber = String(senior_doc_number || '').trim();
+  const cleanSeniorDocType = cSen > 0 ? String(senior_doc_type || 'Adulto Mayor').trim() : null;
+  const cleanSeniorDocName = cSen > 0 ? String(senior_doc_name || nombre || '').trim() : null;
+  const rawSeniorDocInput = senior_doc_url || senior_doc_file || null;
+
+  if (cSen > 0 && isPublic && (!cleanSeniorDocNumber || !rawSeniorDocInput)) {
+    return res.status(400).json({
+      status: 'ERROR',
+      message: 'Para aplicar el 50% de descuento (Adulto Mayor / Discapacidad), ingresa el número y adjunta la foto o PDF de la cédula o carnet correspondiente para verificación y reporte al teatro.'
     });
   }
 
@@ -188,7 +241,7 @@ exports.createOrder = async (req, res) => {
     } else if (!targetLocalidad) {
       // Si no usa localidades pero es aforo general
       const soldRes = await client.query(
-        `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child), 0)::integer as sold
+        `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child + COALESCE(ticket_count_senior, 0)), 0)::integer as sold
          FROM orders WHERE schedule_id = $1 AND payment_status != 'Anulado'`,
         [scheduleId]
       );
@@ -205,39 +258,44 @@ exports.createOrder = async (req, res) => {
       }
     }
 
-    // 5. Calcular Precios Netos
+    // 5. Calcular Precios Netos (50% Adulto Mayor / Discapacidad aplica SIEMPRE sobre taquilla general/base y NO se acumula con otras promociones)
     let promoActiva = false;
     if (event.promo_type !== 'Ninguna') {
       if (!event.promo_deadline) promoActiva = true;
       else if (new Date() <= new Date(event.promo_deadline)) promoActiva = true;
     }
 
+    const baseAdultPrice = parseFloat(event.price_adult) || 0;
+    const priceSeniorBase = Math.round(baseAdultPrice * 0.5 * 100) / 100;
+    const regularQtyForSingleOrLoc = Math.max(0, totalQty - cSen);
     let precioNeto = 0;
+
     if (targetLocalidad) {
-      // Precio dictado por la localidad
-      const baseLocPrice = parseFloat(targetLocalidad.precio);
-      precioNeto = totalQty * baseLocPrice;
+      const baseLocPrice = parseFloat(targetLocalidad.precio) || 0;
+      const priceSeniorLoc = Math.round(baseLocPrice * 0.5 * 100) / 100;
+      precioNeto = (regularQtyForSingleOrLoc * baseLocPrice) + (cSen * priceSeniorLoc);
     } else if (event.is_single_rate) {
-      const priceUnit = promoActiva && event.promo_type === 'Preventa' ? event.price_promo : event.price_adult;
+      const priceUnit = promoActiva && event.promo_type === 'Preventa' ? parseFloat(event.price_promo) : baseAdultPrice;
       if (promoActiva && event.promo_type === '2x1') {
-        precioNeto = ((Math.floor(totalQty / 2) * event.price_adult) + ((totalQty % 2) * event.price_adult));
+        precioNeto = ((Math.floor(regularQtyForSingleOrLoc / 2) * baseAdultPrice) + ((regularQtyForSingleOrLoc % 2) * baseAdultPrice)) + (cSen * priceSeniorBase);
       } else {
-        precioNeto = totalQty * priceUnit;
+        precioNeto = (regularQtyForSingleOrLoc * priceUnit) + (cSen * priceSeniorBase);
       }
     } else {
-      const priceAd = promoActiva && event.promo_type === 'Preventa' ? event.price_promo : event.price_adult;
-      const priceNi = event.price_child;
+      const priceAd = promoActiva && event.promo_type === 'Preventa' ? parseFloat(event.price_promo) : baseAdultPrice;
+      const priceNi = parseFloat(event.price_child) || 0;
       const promoChildPrice = parseFloat(event.price_promo) || 0;
 
       if (promoActiva && event.promo_type === '2x1') {
-        precioNeto = ((Math.floor(cAd / 2) * event.price_adult) + ((cAd % 2) * event.price_adult)) + (cNi * priceNi);
+        precioNeto = ((Math.floor(cAd / 2) * baseAdultPrice) + ((cAd % 2) * baseAdultPrice)) + (cNi * priceNi) + (cSen * priceSeniorBase);
       } else if (promoActiva && event.promo_type === '2xNinos' && promoChildPrice > 0) {
-        const childNet = (Math.floor(cNi / 2) * promoChildPrice) + ((cNi % 2) * parseFloat(priceNi));
-        precioNeto = (cAd * parseFloat(priceAd)) + childNet;
+        const childNet = (Math.floor(cNi / 2) * promoChildPrice) + ((cNi % 2) * priceNi);
+        precioNeto = (cAd * priceAd) + childNet + (cSen * priceSeniorBase);
       } else {
-        precioNeto = (cAd * priceAd) + (cNi * priceNi);
+        precioNeto = (cAd * priceAd) + (cNi * priceNi) + (cSen * priceSeniorBase);
       }
     }
+    precioNeto = Math.round(precioNeto * 100) / 100;
 
     const operation = tipoVenta || 'Venta';
     let finalAmount = operation === 'Cortesia' ? 0.00 : precioNeto;
@@ -296,8 +354,27 @@ exports.createOrder = async (req, res) => {
       comprobanteUrl = saveReceiptFile(comprobante);
     }
 
+    const resolvedSeniorDocUrl = (cSen > 0 && rawSeniorDocInput) ? saveDiscountDocFile(rawSeniorDocInput) : null;
+    if (cSen > 0 && isPublic && !resolvedSeniorDocUrl) {
+      await client.query('ROLLBACK');
+      client.release();
+      return res.status(400).json({
+        status: 'ERROR',
+        message: 'El archivo de cédula o carnet de discapacidad no es válido (usa JPG, PNG, WEBP o PDF de hasta 8MB).'
+      });
+    }
+
     // Desglose descriptivo
-    let desglose = targetLocalidad ? `${totalQty}x ${targetLocalidad.nombre}` : (event.is_single_rate ? `${totalQty} Entradas` : `${cAd} Ad / ${cNi} Ni`);
+    const savedAdultCount = (targetLocalidad || event.is_single_rate) ? regularQtyForSingleOrLoc : cAd;
+    const savedChildCount = (targetLocalidad || event.is_single_rate) ? 0 : cNi;
+    let desglose = formatTicketDesglose({
+      cAd: savedAdultCount,
+      cNi: savedChildCount,
+      cSen,
+      isSingleRate: event.is_single_rate,
+      localidadName: targetLocalidad?.nombre,
+      totalQty
+    });
     if (event.has_assigned_seats && seat_labels) {
       desglose += ` [Asientos: ${seat_labels.join(', ')}]`;
     }
@@ -315,13 +392,14 @@ exports.createOrder = async (req, res) => {
     // 6. Insertar la Orden
     const orderInsertRes = await client.query(
       `INSERT INTO orders 
-       (order_num, buyer_id, customer_name, customer_email, customer_whatsapp, event_id, schedule_id, operation_type, payment_method, payment_status, amount_total, amount_net, ticket_count_adult, ticket_count_child, localidad_breakdown, transaction_ref, bank_name, is_final_consumer, billing_id_number, billing_name, billing_address, billing_email, comprobante_url)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+       (order_num, buyer_id, customer_name, customer_email, customer_whatsapp, event_id, schedule_id, operation_type, payment_method, payment_status, amount_total, amount_net, ticket_count_adult, ticket_count_child, ticket_count_senior, senior_doc_type, senior_doc_number, senior_doc_name, senior_doc_url, localidad_breakdown, transaction_ref, bank_name, is_final_consumer, billing_id_number, billing_name, billing_address, billing_email, comprobante_url)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
        RETURNING *`,
       [
         orderNum, buyerId, nombre, email || null, cleanWhatsapp, idEvento, scheduleId,
         operation, metodoPago || 'Efectivo', paymentStatus, finalAmount, operation === 'Cortesia' ? 0.00 : precioNeto,
-        targetLocalidad ? totalQty : cAd, targetLocalidad ? 0 : cNi,
+        savedAdultCount, savedChildCount, cSen,
+        cleanSeniorDocType, cleanSeniorDocNumber || null, cleanSeniorDocName, resolvedSeniorDocUrl,
         localidadBreakdown ? JSON.stringify(localidadBreakdown) : null,
         numTransaccion || null, banco || null,
         is_final_consumer !== false, billing_id_number || null, billing_name || null, billing_address || null, billing_email || null,
@@ -335,7 +413,14 @@ exports.createOrder = async (req, res) => {
     for (let idx = 0; idx < totalQty; idx++) {
       const ticketCode = `TKT-${timestamp}-${idx + 1}`;
       const seat = event.has_assigned_seats ? seat_labels[idx] : null;
-      const type = targetLocalidad ? targetLocalidad.nombre : (event.is_single_rate ? 'General' : (idx < cAd ? 'Adulto' : 'Niño'));
+      let type = 'General';
+      if (targetLocalidad) {
+        type = idx < regularQtyForSingleOrLoc ? targetLocalidad.nombre : `${targetLocalidad.nombre} (3ra Edad/Disc.)`;
+      } else if (event.is_single_rate) {
+        type = idx < regularQtyForSingleOrLoc ? 'General' : 'Adulto Mayor / Discapacidad';
+      } else {
+        type = idx < cAd ? 'Adulto' : (idx < cAd + cNi ? 'Niño' : 'Adulto Mayor / Discapacidad');
+      }
 
       const ticketInsertRes = await client.query(
         `INSERT INTO tickets (order_id, localidad_id, ticket_code, ticket_type, seat_label, status)
@@ -351,7 +436,7 @@ exports.createOrder = async (req, res) => {
       let billableTickets = totalQty;
       if (operation === 'Cortesia') {
         const courtesyCountRes = await client.query(
-          `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child), 0)::integer as total_courtesies
+          `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child + COALESCE(ticket_count_senior, 0)), 0)::integer as total_courtesies
            FROM orders 
            WHERE schedule_id = $1 AND operation_type = 'Cortesia' AND payment_status != 'Anulado' AND id != $2`,
           [scheduleId, newOrder.id]
@@ -665,10 +750,10 @@ exports.updateOrderStatus = async (req, res) => {
       const eventRes = await client.query('SELECT * FROM events WHERE id = $1', [order.event_id]);
       const event = eventRes.rows[0];
       if (event && event.organizer_id) {
-        let billableTickets = order.ticket_count_adult + order.ticket_count_child || tickets.length;
+        let billableTickets = (order.ticket_count_adult + order.ticket_count_child + (parseInt(order.ticket_count_senior || 0))) || tickets.length;
         if (order.operation_type === 'Cortesia') {
           const courtesyCountRes = await client.query(
-            `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child), 0)::integer as total_courtesies
+            `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child + COALESCE(ticket_count_senior, 0)), 0)::integer as total_courtesies
              FROM orders 
              WHERE schedule_id = $1 AND operation_type = 'Cortesia' AND payment_status = 'Pagado' AND id != $2`,
             [order.schedule_id, id]
@@ -696,8 +781,15 @@ exports.updateOrderStatus = async (req, res) => {
       if (eventRes.rows.length > 0 && scheduleRes.rows.length > 0) {
         const event = eventRes.rows[0];
         const schedule = scheduleRes.rows[0];
-        const totalQty = order.ticket_count_adult + order.ticket_count_child || tickets.length;
-        let desglose = event.is_single_rate ? `${totalQty} Entradas` : `${order.ticket_count_adult} Ad / ${order.ticket_count_child} Ni`;
+        const totalQty = (order.ticket_count_adult + order.ticket_count_child + (parseInt(order.ticket_count_senior || 0))) || tickets.length;
+        let desglose = formatTicketDesglose({
+          cAd: order.ticket_count_adult,
+          cNi: order.ticket_count_child,
+          cSen: order.ticket_count_senior || 0,
+          isSingleRate: event.is_single_rate,
+          localidadName: order.localidad_breakdown?.nombre,
+          totalQty
+        });
         
         const seatLabels = tickets.map(t => t.seat_label).filter(Boolean);
         if (seatLabels.length > 0) desglose += ` [Asientos: ${seatLabels.join(', ')}]`;
@@ -862,10 +954,10 @@ exports.updateOrderStatus = async (req, res) => {
       const eventRes = await client.query('SELECT * FROM events WHERE id = $1', [order.event_id]);
       const event = eventRes.rows[0];
       if (event && event.organizer_id) {
-        let billableTickets = order.ticket_count_adult + order.ticket_count_child || tickets.length;
+        let billableTickets = (order.ticket_count_adult + order.ticket_count_child + (parseInt(order.ticket_count_senior || 0))) || tickets.length;
         if (order.operation_type === 'Cortesia') {
           const courtesyCountRes = await client.query(
-            `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child), 0)::integer as total_courtesies
+            `SELECT COALESCE(SUM(ticket_count_adult + ticket_count_child + COALESCE(ticket_count_senior, 0)), 0)::integer as total_courtesies
              FROM orders 
              WHERE schedule_id = $1 AND operation_type = 'Cortesia' AND payment_status = 'Pagado' AND id != $2`,
             [order.schedule_id, id]
@@ -893,8 +985,15 @@ exports.updateOrderStatus = async (req, res) => {
       if (eventRes.rows.length > 0 && scheduleRes.rows.length > 0) {
         const event = eventRes.rows[0];
         const schedule = scheduleRes.rows[0];
-        const totalQty = order.ticket_count_adult + order.ticket_count_child || tickets.length;
-        let desglose = event.is_single_rate ? `${totalQty} Entradas` : `${order.ticket_count_adult} Ad / ${order.ticket_count_child} Ni`;
+        const totalQty = (order.ticket_count_adult + order.ticket_count_child + (parseInt(order.ticket_count_senior || 0))) || tickets.length;
+        let desglose = formatTicketDesglose({
+          cAd: order.ticket_count_adult,
+          cNi: order.ticket_count_child,
+          cSen: order.ticket_count_senior || 0,
+          isSingleRate: event.is_single_rate,
+          localidadName: order.localidad_breakdown?.nombre,
+          totalQty
+        });
         
         const seatLabels = tickets.map(t => t.seat_label).filter(Boolean);
         if (seatLabels.length > 0) desglose += ` [Asientos: ${seatLabels.join(', ')}]`;
