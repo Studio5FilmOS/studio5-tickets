@@ -4,6 +4,10 @@ const logisticsController = require('../controllers/logisticsController');
 const authMiddleware = require('../middleware/authMiddleware');
 const roleMiddleware = require('../middleware/roleMiddleware');
 
+// Endpoints protegidos para KAI (consulta en tiempo real de campañas y contactos por estado)
+router.get('/kai-campaigns', logisticsController.kaiGetCampaigns);
+router.get('/kai-contacts', logisticsController.kaiGetContacts);
+
 // Rutas de Campañas (Admin, Organizador y Staff)
 router.get('/campaigns', authMiddleware, roleMiddleware(['admin', 'organizer', 'staff']), logisticsController.getCampaigns);
 router.post('/campaigns', authMiddleware, roleMiddleware(['admin', 'organizer']), logisticsController.createCampaign);

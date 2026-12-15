@@ -1,5 +1,95 @@
 const { query, pool } = require('../config/db');
 const { ensureReconciliationTables } = require('../services/logisticsReconciliationService');
+const { captureMarketingContact } = require('../services/whatsappService');
+
+const verifyKaiSecret = (req, res) => {
+  const expected = String(process.env.KAI_TICKET_SECRET || process.env.KAI_BROADCAST_KEY || '').trim();
+  if (!expected) {
+    res.status(503).json({ status: 'ERROR', message: 'KAI_TICKET_SECRET no está configurado.' });
+    return false;
+  }
+  const provided = String(req.headers['x-kai-secret'] || req.headers['x-kai-broadcast-key'] || '').trim();
+  if (provided !== expected) {
+    res.status(401).json({ status: 'ERROR', message: 'No autorizado.' });
+    return false;
+  }
+  return true;
+};
+
+const normalizeLogisticsPhone = (raw) => {
+  if (!raw) return '';
+  let digits = String(raw).replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('09') && digits.length === 10) return '593' + digits.slice(1);
+  if (digits.length === 9 && digits.startsWith('9')) return '593' + digits;
+  return digits.length >= 9 ? digits : '';
+};
+
+const extractLogisticsContact = (assignedData) => {
+  const data = (assignedData && typeof assignedData === 'object' && !Array.isArray(assignedData)) ? assignedData : {};
+  let name = '';
+  let phone = '';
+  let email = '';
+  let group = '';
+  const keys = Object.keys(data);
+
+  for (const rawKey of keys) {
+    if (rawKey === 'batch_codes' || rawKey === 'cantidad') continue;
+    const rawVal = data[rawKey];
+    if (rawVal === null || rawVal === undefined) continue;
+    const valStr = typeof rawVal === 'string' || typeof rawVal === 'number' ? String(rawVal).trim() : '';
+    if (!valStr) continue;
+
+    const normKey = rawKey.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+    if (!phone && /(whatsapp|telefono|tel|celular|movil|phone|contacto|numero|cel)/.test(normKey)) {
+      const candidate = normalizeLogisticsPhone(valStr);
+      if (candidate) phone = candidate;
+    } else if (!email && /(email|correo|mail)/.test(normKey)) {
+      if (valStr.includes('@')) email = valStr.toLowerCase();
+    } else if (!name && /(nombre|name|beneficiario|responsable|persona|cliente|familia|donante|padrino|encargado)/.test(normKey)) {
+      name = valStr;
+    } else if (!group && /(grupo|sector|comunidad|parroquia|zona|curso|ministerio|area|equipo|barrio|ciudadela)/.test(normKey)) {
+      group = valStr;
+    }
+  }
+
+  // Fallback por valor si no coincidió nombre de clave para teléfono o email
+  if (!phone) {
+    for (const rawKey of keys) {
+      if (rawKey === 'batch_codes' || rawKey === 'cantidad') continue;
+      const valStr = typeof data[rawKey] === 'string' || typeof data[rawKey] === 'number' ? String(data[rawKey]).trim() : '';
+      if (!valStr) continue;
+      const digits = valStr.replace(/\D/g, '');
+      if (digits.length >= 9 && digits.length <= 15 && !valStr.includes('@')) {
+        const candidate = normalizeLogisticsPhone(valStr);
+        if (candidate) { phone = candidate; break; }
+      }
+    }
+  }
+
+  return {
+    name: name || 'Amigo(a)',
+    phone,
+    email,
+    group,
+    keys: keys.filter(k => k !== 'batch_codes' && k !== 'cantidad')
+  };
+};
+
+const syncLogisticsContactToKai = async (assignedData, { campaignName = '', status = 'DISPATCHED', itemCodes = [] } = {}) => {
+  const c = extractLogisticsContact(assignedData);
+  if (!c.phone && !c.email) return;
+  await captureMarketingContact({
+    platform: 'tickets-logistica',
+    full_name: c.name,
+    email: c.email,
+    phone: c.phone,
+    source_action: status === 'RECEIVED' ? 'logistics_received' : 'logistics_dispatched',
+    segment_tag: status === 'RECEIVED' ? 'Entregado' : 'Pendiente',
+    metadata: { campaign_name: campaignName, group: c.group, codes: itemCodes, status }
+  });
+};
 
 // Helper interno: resuelve todas las filas activas de un lote a partir de un ítem
 const resolveBatchRows = async (campaignId, item, clientQuery = query, lockRows = false) => {
@@ -719,6 +809,11 @@ exports.dispatchItems = async (req, res) => {
     );
 
     await client.query('COMMIT');
+    syncLogisticsContactToKai(mergedData, {
+      campaignName: `Campaña ${campaign_id}`,
+      status: targetStatus,
+      itemCodes: batchCodes
+    }).catch(() => {});
     res.json({ 
       status: 'OK', 
       message: immediate_delivery 
@@ -876,6 +971,11 @@ exports.receiveItem = async (req, res) => {
     const totalAssigned = batch.total;
     const remainingCount = Math.max(0, totalAssigned - newDelivered);
     const isCompleted = newDelivered >= totalAssigned;
+    syncLogisticsContactToKai(item.assigned_data, {
+      campaignName: item.campaign_name || '',
+      status: isCompleted ? 'RECEIVED' : 'DISPATCHED',
+      itemCodes: rowsToMark.map(r => r.item_code)
+    }).catch(() => {});
 
     res.json({
       status: 'OK',
@@ -1208,6 +1308,214 @@ exports.getReconciliationReport = async (req, res) => {
         affected_by_beneficiary: affectedByBeneficiary,
         live_anomalies: liveAnomaliesRes.rows || []
       }
+    });
+  } catch (error) {
+    res.status(500).json({ status: 'ERROR', message: error.message });
+  }
+};
+
+// Cargar y agrupar contactos reales de campañas logísticas (deduplicados por teléfono por campaña)
+const loadGroupedLogisticsContacts = async ({ campaignId = '', campaignName = '' } = {}) => {
+  const conds = ["i.status IN ('DISPATCHED', 'RECEIVED')"];
+  const params = [];
+
+  if (campaignId) {
+    params.push(campaignId);
+    conds.push(`c.id = $${params.length}`);
+  }
+  if (campaignName) {
+    params.push(`%${campaignName}%`);
+    conds.push(`c.name ILIKE $${params.length}`);
+  }
+
+  const itemsRes = await query(
+    `SELECT
+       c.id AS campaign_id,
+       c.name AS campaign_name,
+       i.item_code,
+       i.status,
+       i.assigned_data,
+       i.dispatched_at,
+       i.received_at
+     FROM logistics_items i
+     JOIN logistics_campaigns c ON c.id = i.campaign_id
+     WHERE ${conds.join(' AND ')}
+     ORDER BY c.created_at DESC, i.item_code ASC`,
+    params
+  );
+
+  const grouped = new Map();
+  let syntheticId = 1;
+
+  for (const row of itemsRes.rows || []) {
+    const info = extractLogisticsContact(row.assigned_data);
+    const dedupKey = info.phone
+      ? `${row.campaign_id}:p:${info.phone}`
+      : `${row.campaign_id}:n:${info.name.toLowerCase()}:${row.item_code}`;
+
+    if (!grouped.has(dedupKey)) {
+      grouped.set(dedupKey, {
+        id: syntheticId++,
+        platform: 'tickets-logistica',
+        campaign_id: row.campaign_id,
+        campaign_name: row.campaign_name,
+        full_name: info.name,
+        phone: info.phone,
+        email: info.email,
+        group: info.group,
+        pending_codes: [],
+        received_codes: [],
+        data_keys: info.keys,
+        last_activity_at: row.received_at || row.dispatched_at || null
+      });
+    }
+
+    const entry = grouped.get(dedupKey);
+    if ((!entry.full_name || entry.full_name === 'Amigo(a)') && info.name && info.name !== 'Amigo(a)') {
+      entry.full_name = info.name;
+    }
+    if (!entry.email && info.email) entry.email = info.email;
+    if (!entry.group && info.group) entry.group = info.group;
+    for (const k of info.keys) {
+      if (!entry.data_keys.includes(k)) entry.data_keys.push(k);
+    }
+
+    if (row.status === 'DISPATCHED') {
+      if (!entry.pending_codes.includes(row.item_code)) entry.pending_codes.push(row.item_code);
+    } else if (row.status === 'RECEIVED') {
+      if (!entry.received_codes.includes(row.item_code)) entry.received_codes.push(row.item_code);
+    }
+  }
+
+  return Array.from(grouped.values()).map((entry) => {
+    const logisticsStatus = entry.pending_codes.length > 0 ? 'DISPATCHED' : 'RECEIVED';
+    return {
+      ...entry,
+      logistics_status: logisticsStatus,
+      pending_count: entry.pending_codes.length,
+      received_count: entry.received_codes.length,
+      segment_tag: `${entry.campaign_name} (${logisticsStatus === 'DISPATCHED' ? 'Pendiente' : 'Entregado'})`,
+      ai_profile: [entry.campaign_name, entry.group, logisticsStatus === 'DISPATCHED' ? 'asignado_pendiente' : 'entregado'].filter(Boolean).join(' '),
+      tags: ['tickets-logistica', logisticsStatus.toLowerCase(), ...(entry.group ? [entry.group.toLowerCase()] : [])],
+      whatsapp_opt_in: Boolean(entry.phone),
+      email_opt_in: Boolean(entry.email)
+    };
+  });
+};
+
+// Endpoint KAI: Resumen en tiempo real de campañas de Logística (Canastas)
+exports.kaiGetCampaigns = async (req, res) => {
+  if (!verifyKaiSecret(req, res)) return;
+
+  try {
+    const campRes = await query(
+      `SELECT
+         c.id,
+         c.name,
+         c.description,
+         c.status,
+         u.name AS organizer_name,
+         COUNT(i.id)::integer AS total_items_count,
+         COUNT(i.id) FILTER (WHERE i.status = 'AVAILABLE')::integer AS available_count,
+         COUNT(i.id) FILTER (WHERE i.status = 'DISPATCHED')::integer AS dispatched_count,
+         COUNT(i.id) FILTER (WHERE i.status = 'RECEIVED')::integer AS received_count
+       FROM logistics_campaigns c
+       LEFT JOIN users u ON u.id = c.organizer_id
+       LEFT JOIN logistics_items i ON i.campaign_id = c.id
+       GROUP BY c.id, u.name
+       ORDER BY c.created_at DESC`
+    );
+
+    const contacts = await loadGroupedLogisticsContacts({});
+    const byCampaign = new Map();
+    for (const c of contacts) {
+      if (!byCampaign.has(c.campaign_id)) {
+        byCampaign.set(c.campaign_id, {
+          pendingTotal: 0,
+          pendingWa: 0,
+          deliveredTotal: 0,
+          deliveredWa: 0,
+          keys: new Set(),
+          groups: new Set()
+        });
+      }
+      const agg = byCampaign.get(c.campaign_id);
+      for (const k of c.data_keys || []) agg.keys.add(k);
+      if (c.group) agg.groups.add(c.group);
+      if (c.logistics_status === 'DISPATCHED') {
+        agg.pendingTotal++;
+        if (c.phone) agg.pendingWa++;
+      } else {
+        agg.deliveredTotal++;
+        if (c.phone) agg.deliveredWa++;
+      }
+    }
+
+    const campaigns = (campRes.rows || []).map((row) => {
+      const agg = byCampaign.get(row.id);
+      return {
+        ...row,
+        unique_pending_contacts: agg?.pendingTotal || 0,
+        unique_pending_whatsapp: agg?.pendingWa || 0,
+        unique_delivered_contacts: agg?.deliveredTotal || 0,
+        unique_delivered_whatsapp: agg?.deliveredWa || 0,
+        sample_groups: agg ? Array.from(agg.groups).slice(0, 20) : [],
+        assigned_data_keys: agg ? Array.from(agg.keys) : []
+      };
+    });
+
+    res.json({
+      status: 'OK',
+      total_campaigns: campaigns.length,
+      campaigns
+    });
+  } catch (error) {
+    res.status(500).json({ status: 'ERROR', message: error.message });
+  }
+};
+
+// Endpoint KAI: Contactos reales filtrados por campaña y estado (DISPATCHED / RECEIVED / ALL)
+exports.kaiGetContacts = async (req, res) => {
+  if (!verifyKaiSecret(req, res)) return;
+
+  try {
+    const campaignId = String(req.query.campaign_id || '').trim();
+    const campaignName = String(req.query.campaign_name || '').trim();
+    const statusRaw = String(req.query.status || 'DISPATCHED').trim().toUpperCase();
+    const statusFilter = ['DISPATCHED', 'RECEIVED', 'ALL'].includes(statusRaw) ? statusRaw : 'DISPATCHED';
+    const keyword = String(req.query.keyword || '').trim().toLowerCase();
+
+    let contacts = await loadGroupedLogisticsContacts({ campaignId, campaignName });
+
+    if (statusFilter !== 'ALL') {
+      contacts = contacts.filter(c => c.logistics_status === statusFilter);
+    }
+
+    if (keyword) {
+      contacts = contacts.filter((c) => {
+        const hay = [
+          c.full_name,
+          c.phone,
+          c.email,
+          c.group,
+          c.campaign_name,
+          c.pending_codes.join(' '),
+          c.received_codes.join(' ')
+        ].join(' ').toLowerCase();
+        return hay.includes(keyword);
+      });
+    }
+
+    const withWhatsapp = contacts.filter(c => Boolean(c.phone)).length;
+    const withEmail = contacts.filter(c => Boolean(c.email)).length;
+
+    res.json({
+      status: 'OK',
+      status_filter: statusFilter,
+      total_contacts: contacts.length,
+      with_whatsapp: withWhatsapp,
+      with_email: withEmail,
+      contacts
     });
   } catch (error) {
     res.status(500).json({ status: 'ERROR', message: error.message });
