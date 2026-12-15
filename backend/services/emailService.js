@@ -302,12 +302,14 @@ exports.sendVerificationOtpEmail = async ({ email, name, code }) => {
 };
 
 // Función para enviar correos de difusión segmentada desde KAI
-exports.sendMarketingBroadcastEmail = async ({ email, name, subject, message, campaignName }) => {
+exports.sendMarketingBroadcastEmail = async ({ email, name, subject, message, campaignName, mediaUrl, linkUrl }) => {
   if (!email || !email.includes('@')) return false;
   const fromName = process.env.SMTP_FROM_NAME || 'Studio 5 Film & Art';
   const smtpUser = process.env.SMTP_USER || 'ventas@studio5film.com';
   const firstName = String(name || 'Amigo(a)').trim().split(' ')[0] || 'Amigo(a)';
   const safeMsg = String(message || '').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>');
+  const cleanMediaUrl = /^https?:\/\//i.test(String(mediaUrl || '').trim()) ? String(mediaUrl).trim() : '';
+  const cleanLinkUrl = /^https?:\/\//i.test(String(linkUrl || '').trim()) ? String(linkUrl).trim() : 'https://ticket.studio5film.com';
 
   const htmlBody = `
     <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #0a0c10; color: #f3f4f6; padding: 28px; border-radius: 14px; border: 1px solid #d4af37;">
@@ -315,12 +317,16 @@ exports.sendMarketingBroadcastEmail = async ({ email, name, subject, message, ca
         <h2 style="color: #DEB841; margin: 0; font-size: 20px; letter-spacing: 1px;">STUDIO 5 FILM &amp; ART</h2>
         <p style="color: #9ca3af; font-size: 12px; margin: 6px 0 0 0;">${campaignName || 'Novedades y Cartelera'}</p>
       </div>
+      ${cleanMediaUrl ? `<div style="margin-bottom: 18px; text-align: center;"><a href="${cleanLinkUrl}" target="_blank" style="text-decoration: none;"><img src="${cleanMediaUrl}" alt="${campaignName || 'Studio 5'}" style="width: 100%; max-width: 540px; height: auto; border-radius: 12px; border: 1px solid #262936; display: block; margin: 0 auto;" /></a></div>` : ''}
       <p style="font-size: 15px; line-height: 1.6;">Hola <b>${firstName}</b>,</p>
       <div style="background: #141821; border: 1px solid #262936; border-radius: 10px; padding: 18px; margin: 16px 0; font-size: 15px; line-height: 1.65; color: #e5e7eb;">
         ${safeMsg}
       </div>
-      <p style="font-size: 13px; color: #9ca3af; margin-top: 20px;">
-        Descubre nuestra cartelera y novedades en <a href="https://ticket.studio5film.com" style="color: #DEB841;">ticket.studio5film.com</a>.
+      <div style="text-align: center; margin: 22px 0 10px 0;">
+        <a href="${cleanLinkUrl}" target="_blank" style="display: inline-block; background: linear-gradient(90deg, #f59e0b, #d4af37); color: #000000; font-weight: 800; font-size: 13px; text-decoration: none; padding: 12px 24px; border-radius: 999px; letter-spacing: 0.5px;">VER MÁS / RESERVAR AQUÍ</a>
+      </div>
+      <p style="font-size: 12px; color: #9ca3af; margin-top: 14px; text-align: center;">
+        Cartelera y novedades en <a href="${cleanLinkUrl}" style="color: #DEB841;">${cleanLinkUrl.replace(/^https?:\/\//i, '')}</a>
       </p>
       <div style="margin-top: 24px; color: #6b7280; font-size: 11px; text-align: center;">
         &copy; 2026 ${fromName}

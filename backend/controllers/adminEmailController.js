@@ -168,7 +168,7 @@ exports.syncCrmContacts = async (req, res) => {
 };
 
 exports.broadcastMarketingEmail = async (req, res) => {
-  const { campaignName, subject, message, recipients } = req.body || {};
+  const { campaignName, subject, message, recipients, mediaUrl, linkUrl } = req.body || {};
   if (!message || !Array.isArray(recipients) || recipients.length === 0) {
     return res.status(400).json({ ok: false, error: 'Se requiere message y recipients.' });
   }
@@ -183,7 +183,9 @@ exports.broadcastMarketingEmail = async (req, res) => {
       name: r?.name || 'Amigo(a)',
       subject: subject || campaignName || 'Novedades Studio 5',
       message,
-      campaignName
+      campaignName,
+      mediaUrl,
+      linkUrl
     });
     if (ok) sent++;
     else failed++;
